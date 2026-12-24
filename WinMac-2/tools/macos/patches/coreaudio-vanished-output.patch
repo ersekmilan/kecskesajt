@@ -1,0 +1,151 @@
+winecoreaudio: keep sound on the Mac's output when it changes mid-game.
+
+With coreaudio-follow-default-output.patch a playback stream opened on the
+default device follows the default output, but taking out AirPods (or
+connecting them after the start) still left the title silent until it was
+restarted:
+
+- A kAudioUnitSubType_DefaultOutput unit whose device goes away can stop
+  pulling. The title's spatial stream then stays full, WinMac's steady
+  wrapper tells the title after its retries, and the title opens new streams.
+- Those new streams name the endpoint the title had at the start. If that
+  device is gone (the AirPods), dev_id_from_device returns
+  kAudioObjectUnknown and the stream is pinned to no device. If it is still
+  there (the speakers, after AirPods were connected), the stream is pinned
+  to it, because only a stream on the default device followed it.
+
+With this patch every playback stream follows the default output (the title
+only ever plays to the default endpoint; WINMAC_AUDIO_FOLLOW_DEFAULT=0 still
+pins streams as before), a following stream starts its unit again whenever
+the default output changes, and a request for a playback device that is gone
+is answered from the default output (mix format, format checks, the stream).
+Each restart writes "winmac_coreaudio: the default output changed to <id>:
+stream <p> started again (<status>)" on stderr.
+
+Tested on an M5 Max with AirPods Pro: started on the speakers, AirPods
+connected, taken out and connected again, the sound followed each time.
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -817,7 +817,61 @@
+         WARN("Failed to get device ID for UID %s\n", device);
+ 
+     return id;
++}
++
++static BOOL device_alive(AudioDeviceID id)
++{
++    UInt32 alive = 0, size = sizeof(alive);
++    const AudioObjectPropertyAddress addr = {
++        kAudioDevicePropertyDeviceIsAlive,
++        kAudioObjectPropertyScopeGlobal,
++        kAudioObjectPropertyElementMain
++    };
++    if (id == kAudioObjectUnknown) return FALSE;
++    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &alive) != noErr) return FALSE;
++    return alive != 0;
++}
++
++/* The device a request for `device` lands on. A playback device that is gone (AirPods taken out or
++ * switched off: the title asks again for the endpoint it had) is taken as the default output, so the
++ * new stream follows the default instead of being pinned to no device. */
++static AudioDeviceID dev_id_for(const char *device, EDataFlow flow)
++{
++    AudioDeviceID id = dev_id_from_device(device);
++    if (flow == eRender && follow_default_output() && !device_alive(id)) {
++        AudioDeviceID def = default_output_dev_id();
++        if (def != kAudioObjectUnknown) {
++            WARN("render device %s is gone, using the default output %u\n", device, (unsigned int)def);
++            return def;
++        }
++    }
++    return id;
++}
++
++/* A stream that follows the default output: when the default changes (a device added, taken out or
++ * picked in Control Center), the unit is started again on it. Taking out the device a
++ * kAudioUnitSubType_DefaultOutput unit plays to can leave the unit stopped, so the client's buffer
++ * stays full and the title hears nothing again until it restarts. */
++static OSStatus default_output_changed(AudioObjectID obj, UInt32 count,
++        const AudioObjectPropertyAddress *addrs, void *user)
++{
++    struct coreaudio_stream *stream = user;
++    OSStatus sc;
++    if (!stream->unit) return noErr;
++    AudioOutputUnitStop(stream->unit);
++    AudioUnitUninitialize(stream->unit);
++    sc = AudioUnitInitialize(stream->unit);
++    if (sc == noErr) sc = AudioOutputUnitStart(stream->unit);
++    fprintf(stderr, "winmac_coreaudio: the default output changed to %u: stream %p started again (%d)\n",
++            (unsigned int)default_output_dev_id(), stream, (int)sc);
++    return noErr;
+ }
++
++static const AudioObjectPropertyAddress default_output_addr = {
++    kAudioHardwarePropertyDefaultOutputDevice,
++    kAudioObjectPropertyScopeGlobal,
++    kAudioObjectPropertyElementMain
++};
+ 
+ static NTSTATUS unix_create_stream(void *args)
+ {
+@@ -842,7 +896,7 @@
+ 
+     stream->period = params->period;
+     stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
+-    stream->dev_id = dev_id_from_device(params->device);
++    stream->dev_id = dev_id_for(params->device, params->flow);
+     stream->flow = params->flow;
+     stream->flags = params->flags;
+     stream->share = params->share;
+@@ -858,9 +912,11 @@
+         stream->bufsize_frames += stream->cushion_frames + stream->period_frames;
+     }
+ 
++    /* Every playback stream follows the default output: the title plays to the default endpoint, and
++     * a stream it opens again after a switch names the endpoint it had at the start (the speakers
++     * after AirPods were connected, say), which would otherwise pin the new stream there. */
+     stream->follow_default = stream->flow == eRender
+-        && follow_default_output()
+-        && stream->dev_id == default_output_dev_id();
++        && follow_default_output();
+     if(!(stream->unit = get_audiounit(stream->flow, stream->dev_id, stream->follow_default))){
+         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+         goto end;
+@@ -916,6 +972,8 @@
+         params->result = osstatus_to_hresult(sc);
+         goto end;
+     }
++    if(stream->follow_default)
++        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &default_output_addr, default_output_changed, stream);
+ 
+     size = stream->bufsize_frames * stream->fmt->nBlockAlign;
+     if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
+@@ -957,6 +1015,8 @@
+         NtClose(params->timer_thread);
+     }
+ 
++    if(stream->follow_default)
++        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &default_output_addr, default_output_changed, stream);
+     if(stream->unit){
+         AudioOutputUnitStop(stream->unit);
+         AudioComponentInstanceDispose(stream->unit);
+@@ -1136,7 +1196,7 @@
+     UInt32 size;
+     OSStatus sc;
+     int i;
+-    const AudioDeviceID dev_id = dev_id_from_device(params->device);
++    const AudioDeviceID dev_id = dev_id_for(params->device, params->flow);
+ 
+     params->fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+ 
+@@ -1235,7 +1295,7 @@
+     AudioStreamBasicDescription dev_desc;
+     AudioConverterRef converter;
+     AudioComponentInstance unit;
+-    const AudioDeviceID dev_id = dev_id_from_device(params->device);
++    const AudioDeviceID dev_id = dev_id_for(params->device, params->flow);
+ 
+     unit = get_audiounit(params->flow, dev_id, FALSE);
+ 

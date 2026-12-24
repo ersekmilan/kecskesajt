@@ -1,0 +1,44 @@
+WinMac
+Copyright (C) 2026 WinMac contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.
+
+Modified work
+-------------
+WinMac is a modified version of earlier GPL-3.0-or-later compatibility-layer
+projects, combined and changed for Apple Silicon Macs from 2026 onward. The
+copyright of their authors in the parts that come from them is kept; this
+release carries no change to their licence.
+
+Included third-party material
+-----------------------------
+- crates/winmac-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
+  (MIT licence, notice kept in the file).
+- crates/winmac-formats/src/texture.rs: tiling rules derived from AMD addrlib
+  (MIT licence, notice kept in the file).
+- tools/macos/patches/wineserver-view-tree.patch: a Wine patch written by
+  UwUCammie against Wine 11.22 (LGPL-2.1-or-later, as Wine). The other
+  patches in tools/macos/patches apply to CodeWeavers' CrossOver Wine source
+  and share its licence.
+
+Fetched at setup, not included
+------------------------------
+- tools/macos/fetch-arm64-loader.sh downloads the signed native ARM64 Wine
+  loader (wine.app) of the MetalSharp Wine release it names, for the optional
+  native ARM64 setup. The loader is Wine's (LGPL-2.1-or-later); that project's
+  own material is AGPL-3.0. It is used as published, signature included, and
+  is not part of this repository or of WinMac's releases.
+
+No game files
+-------------
+This repository contains no game executables, data, assets or saves. You need
+your own legally obtained copy. WinMac is not affiliated with, endorsed by or
+sponsored by any game developer, publisher or platform holder. All trademarks
+belong to their owners.

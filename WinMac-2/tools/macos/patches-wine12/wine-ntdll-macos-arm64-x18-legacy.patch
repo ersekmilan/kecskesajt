@@ -1,0 +1,174 @@
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index ae8b13f..9472900 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -52,6 +52,10 @@
+ #endif
+ #ifdef __APPLE__
+ # include <os/arch/arm64.h>
++# include <dlfcn.h>
++# include <mach/mach.h>
++# include <mach/mach_vm.h>
++# include <mach-o/getsect.h>
+ #endif
+ 
+ #include "ntstatus.h"
+@@ -64,6 +68,48 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(seh);
+ 
++#ifdef __APPLE__
++/* A loader linked against a macOS SDK older than 13.0 starts with the system's
++ * legacy x18 handling on: x18 is then kept for every thread, and asking for the
++ * newer per-thread switch traps. The switch is left alone in that case. */
++static const char legacy_x18_marker[] __attribute__((used)) = "winmac-legacy-x18";
++static int x18_legacy;
++
++/* A loader linked without the x86-64 layout keeps the first 4 GB as one __PAGEZERO
++ * reservation. Windows needs addresses below 4 GB (the shared user data page among
++ * them), so everything above the first 64 KiB of it is handed back before the first
++ * mapping is made. The system allows that only to a loader holding Apple's
++ * cross-architecture entitlement; without it the reservation stays and startup
++ * reports the missing low memory as before. */
++static void release_low_pagezero(void)
++{
++    const struct segment_command_64 *zero = getsegbyname( "__PAGEZERO" );
++    mach_vm_address_t start = 0x10000;
++
++    if (!zero || zero->vmaddr || zero->vmsize <= start) return;
++    mach_vm_deallocate( mach_task_self(), start, zero->vmsize - start );
++}
++
++static void __attribute__((constructor)) init_x18_legacy(void)
++{
++    uint32_t (*sdk_version)(void) = dlsym( RTLD_DEFAULT, "dyld_get_program_sdk_version" );
++    uint32_t sdk = sdk_version ? sdk_version() : 0;
++
++    x18_legacy = sdk && sdk < 0x000d0000;
++    release_low_pagezero();
++}
++
++__attribute__((used, visibility("hidden"))) void wine_set_custom_x18_abi( bool enabled )
++{
++    if (!x18_legacy) os_set_custom_x18_abi_enabled( enabled );
++}
++
++static inline bool wine_custom_x18_abi(void)
++{
++    return !x18_legacy && os_custom_x18_abi_enabled();
++}
++#endif
++
+ #define NTDLL_DWARF_H_NO_UNWINDER
+ #include "dwarf.h"
+ 
+@@ -315,9 +361,9 @@ static inline struct thread_data *init_handler( ucontext_t *sigcontext )
+ {
+ #ifdef __APPLE__
+     /* If enabled, disable the custom x18 ABI and set the low bit of uc_link for later reference. */
+-    if (os_custom_x18_abi_enabled())
++    if (wine_custom_x18_abi())
+     {
+-        os_set_custom_x18_abi_enabled( false );
++        wine_set_custom_x18_abi( false );
+         sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link | 0x1);
+     }
+ #endif
+@@ -334,13 +380,13 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
+     if (!is_inside_signal_stack( data, (void *)SP_sig(sigcontext )) &&
+         !is_inside_syscall( data, SP_sig(sigcontext )))
+     {
+-        os_set_custom_x18_abi_enabled( true );
++        wine_set_custom_x18_abi( true );
+     }
+     else
+     {
+         /* Could be returning to PE or not: restore the x18 ABI state from when the signal was raised. */
+         if ((uintptr_t)sigcontext->uc_link & 0x1)
+-            os_set_custom_x18_abi_enabled( true );
++            wine_set_custom_x18_abi( true );
+     }
+     sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~0x1);
+ #endif
+@@ -1003,7 +1049,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
+                    "mov x21, x3\n\t"
+                    "mov x22, x4\n\t"
+                    "mov x0, #1\n\t"
+-                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
++                   "bl " __ASM_NAME("wine_set_custom_x18_abi") "\n\t"
+                    "mov x4,  x22\n\t"
+                    "mov x3,  x21\n\t"
+                    "mov x0,  x20\n\t"
+@@ -1729,7 +1775,7 @@ void signal_init_process( TEB *teb )
+ void syscall_dispatcher_return_slowpath(void)
+ {
+ #ifdef __APPLE__
+-    os_set_custom_x18_abi_enabled( false );
++    wine_set_custom_x18_abi( false );
+ #endif
+     raise( SIGUSR2 );
+ }
+@@ -1904,7 +1950,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "stp x6, x7, [sp, #0x30]\n\t"
+                    "str x8,     [sp, #0x40]\n\t"
+                    "mov x0, xzr\n\t"
+-                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
++                   "bl " __ASM_NAME("wine_set_custom_x18_abi") "\n\t"
+                    "ldp x2, x3, [sp, #0x10]\n\t"
+                    "ldp x4, x5, [sp, #0x20]\n\t"
+                    "ldp x6, x7, [sp, #0x30]\n\t"
+@@ -1940,7 +1986,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+ #ifdef __APPLE__
+                    "mov x21, x0\n\t"
+                    "mov x0, #1\n\t"
+-                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
++                   "bl " __ASM_NAME("wine_set_custom_x18_abi") "\n\t"
+                    "mov x0, x21\n\t"
+ #endif
+                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
+@@ -2077,7 +2123,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+                    "mov x20, x0\n\t"
+                    "mov x21, x16\n\t"
+                    "mov x0, xzr\n\t"
+-                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
++                   "bl " __ASM_NAME("wine_set_custom_x18_abi") "\n\t"
+                    "mov x16, x21\n\t"
+                    "mov x0,  x20\n\t"
+ #endif
+@@ -2088,7 +2134,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+ #ifdef __APPLE__
+                    "mov x20, x0\n\t"
+                    "mov x0, #1\n\t"
+-                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
++                   "bl " __ASM_NAME("wine_set_custom_x18_abi") "\n\t"
+                    "mov x0,  x20\n\t"
+                    "ldp x20, x21, [sp, #0xa0]\n\t"
+ #endif
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b2df50a..ea93dcc 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -81,6 +81,10 @@
+ #endif
+ #endif
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++# include <mach-o/getsect.h>
++#endif
++
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winnt.h"
+@@ -3483,6 +3487,12 @@ void virtual_init(void)
+     void * const low_64k = (void *)0x10000;
+     const struct preload_info **preload_info_ptr = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
+     const struct preload_info *preload_info = preload_info_ptr ? *preload_info_ptr : NULL;
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* The ranges of a loader that keeps the first 4 GB as __PAGEZERO describe that
++     * loader's own layout, not this one: the low range is reserved here instead. */
++    const struct segment_command_64 *zero = getsegbyname( "__PAGEZERO" );
++    if (zero && !zero->vmaddr && zero->vmsize > 0x10000) preload_info = NULL;
++#endif
+     pthread_mutexattr_t attr;
+ 
+     pthread_key_create( &thread_data_key, NULL );

@@ -1,0 +1,43 @@
+# Switches for Macs with 16 GB, as testers ran the world on 16 GB Macs
+# (an M4 MacBook Pro and an M1 Pro): textures given up earlier, shader
+# containers kept on disk until translated, and on the D3DMetal host
+# textures viewed for unordered access given up until a shader writes them.
+# Aliasing of title buffers is already off and loose windows already small
+# on these Macs, so they are not set here.
+#
+# Use it with WINMAC_SET=16gb tools/macos/winmac.sh run ... A variable
+# already set in the environment wins over its line here. One NAME=value a
+# line; lines starting with # are skipped.
+
+# Store rewriting and fault tracking, which world runs on main need (README).
+WINMAC_PATCH_MASKED=all
+WINMAC_FAULT_TRACKING=1
+# World loads from a 16 GB Mac outlast the title's hang watchdog.
+WINMAC_NO_HANG_WATCHDOG=1
+# The D3DMetal host only (nothing reads these three with WINMAC_GPU=metal, the launchers' backend): give host
+# textures up below 15 % free memory, until 20 % is free, and those viewed for unordered access until a shader
+# writes them.
+WINMAC_RAM_LOW=0.15
+WINMAC_RAM_FREE=0.20
+WINMAC_EVICT_HEAP_UAV=1
+# Native Metal's counterpart: past fifteen sixteenths of the working set macOS recommends for the device (11.10 of
+# 11.84 GiB on these Macs) the textures no heap slot shows go after 30 frames, and empty heaps are given back at
+# once. A 16 GB M5 Air in the world stands past that target all the time, so it holds for the whole session. Two
+# sessions of six minutes there with hardware rays, one each and on different routes (issue #201): unused textures
+# 0 MiB against 221-244 (16,000 of them), texture heaps 1.73 against 1.84 GiB, the device 11.2-11.7 against
+# 11.7-12.0 GiB of 11.8; uploads took 9-16 ms of a frame against 3-7, the routes not matched. Past the target the
+# settings menu also refuses a change that makes the title reset its frame (old and new render targets together
+# need 1.5 GiB). WINMAC_METAL_GOVERNOR=0 turns it off.
+WINMAC_METAL_GOVERNOR=1
+# Smaller shared buffer heaps (64 MiB instead of 256 MiB): each holds two 32 MiB pager steps or eight 8 MiB
+# staging chunks cleanly, so reaped steps and trimmed staging pools empty heaps back to macOS 4x sooner.
+WINMAC_METAL_BUF_HEAP_MB=64
+# Both backends.
+WINMAC_SPILL_SHADERS=1
+# Streamed mip levels kept on the card after their texture goes, for the next stream-in of the same levels. The
+# ceiling is 128 MiB while the governor reports no target, and a twenty-fourth of its target (473 MiB here) once
+# it does; this line holds either way. Measured with the governor off: walking the city on a 16 GB M5 that kept 22-38 % of
+# them, dropping ~500 MiB every 600 frames to stay under it, so textures streamed in again (popped in) after a look
+# away. At 320 MiB 53-71 % were found, at the same frame rate (interleaved runs: 14.1 / 15.1 against 14.8 / 13.7
+# fps) and the same peak device memory (11.5 GiB).
+WINMAC_KEPT_MIPS_MB=320

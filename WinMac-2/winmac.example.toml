@@ -1,0 +1,30 @@
+# Copy to `winmac.toml` (git-ignored) and point it at YOUR files.
+# Every path must be OUTSIDE the repository; the tools refuse otherwise.
+# Environment variables (shown below) take precedence over this file.
+# WINMAC_CONFIG selects a different config file.
+
+[paths]
+# Your own dump of the title.     env: WINMAC_GAME_DIR
+game_dir = 'D:\winmac-data\game'
+
+# Derived data. Default: %LOCALAPPDATA%\winmac\cache.   env: WINMAC_CACHE_DIR
+# cache_dir = 'D:\winmac-data\cache'
+
+# What titles save (persistent local storage), kept apart from the cache.
+# Default: %LOCALAPPDATA%\winmac\data.   env: WINMAC_DATA_DIR
+# data_dir = 'D:\winmac-data\data'
+
+# AMD FidelityFX for PC: the folder with amd_fidelityfx_upscaler_dx12.dll
+# (FidelityFX SDK, Kits/FidelityFX/signedbin). It upscales in place of a
+# title's console build. Unset: the title's own.   env: WINMAC_FIDELITYFX_DIR
+# fidelityfx_dir = 'D:\winmac-data\fidelityfx'
+
+# Your title profile: the offsets in the title's executable the hooks need
+# (docs/asset-policy.md). WinMac ships none. Unset: the file in
+# <data_dir>\profiles\ whose [image] blake3 is the executable's.
+# env: WINMAC_TITLE_PROFILE (0 turns profiles off)
+# title_profile = 'D:\winmac-data\profile.toml'
+
+# Other Xbox Series titles used to test platform-level code.
+# env: WINMAC_TEST_TITLES (separated by ';')
+test_titles = []
