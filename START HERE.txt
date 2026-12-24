@@ -1,0 +1,38 @@
+WinMac for Apple Silicon • First launch
+
+1. Extract the entire ZIP to a writable folder. Keep WinMac.app beside
+   setup.sh and the other files. Double-click WinMac.app.
+
+2. If macOS says it cannot verify the developer, dismiss the alert.
+   This build is not notarized. Only continue if you trust the source
+   and are confident the download has not been changed. If macOS reports
+   malware or says the app is damaged, stop and do not override the warning.
+
+3. Open Apple menu → System Settings → Privacy & Security. Scroll down
+   to Security, find the message for WinMac, and click Open Anyway.
+   Authenticate if asked, then confirm Open. If the button is missing,
+   try opening WinMac.app again and return to Privacy & Security.
+
+   This exception applies to WinMac. It does not certify the app as safe.
+   Apple’s guide: https://support.apple.com/en-us/102445
+
+   If WinMac then says it can’t find its source files, macOS is running a
+   temporary copy of the app. Quit WinMac, run this in Terminal (use the
+   folder you extracted), and open WinMac.app again:
+       xattr -dr com.apple.quarantine ~/Desktop/WinMac
+
+4. Follow the System page to install prerequisites and choose your own
+   Apple Game Porting Toolkit .dmg. The first build takes about an hour
+   and needs about 15 GB free. Keep WinMac open while setup runs.
+
+5. On Play, choose your own game’s .exe outside the WinMac folder.
+   Start with Series S. Use No rays for the highest expected frame rate,
+   or Hardware rays for fast ray tracing on supported Macs. This mode
+   automatically enables the replacement shaders.
+
+The first launch may show a black screen for a minute, then run at
+1–15 fps for 10 minutes or more. Water, effects and objects may be missing
+while shaders compile. When the shader counter reaches zero, quit and
+start again. Changing lighting can trigger another shader warm-up.
+
+Project: https://github.com/sahib453/WinMac

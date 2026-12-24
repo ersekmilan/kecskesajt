@@ -1,0 +1,114 @@
+mmdevapi: let a spatial audio stream go when its client releases it.
+
+Rebased onto Wine 12.0-rc1.
+
+Each spatial audio object held a reference on its stream, so a client that
+released the stream before its objects kept the stream, its audio client and
+the audio client's timer thread alive. In long sessions thousands of leaked
+timer threads, each waking every 10 ms, took most of the CPU and the frame
+rate fell with them.
+
+Objects no longer hold the stream. When the client releases it, the audio
+client and its timer thread stop at once; objects the client still holds keep
+only the stream's lock and object list, and GetBuffer on them returns
+SPTLAUDCLNT_E_RESOURCES_INVALIDATED.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-wine-arm64.sh.
+
+diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -101,6 +101,14 @@
+     LONG ref;
+     CRITICAL_SECTION lock;
+ 
++    /* Set when the client releases its last reference, before the audio
++     * client goes: GetBuffer on the stream's objects fails from then on. */
++    BOOL released;
++    /* Set once the audio client is gone. Objects the client still holds keep
++     * only this structure, its lock and its object list; the last one frees
++     * them. */
++    BOOL orphaned;
++
+     SpatialAudioImpl *sa_client;
+     SpatialAudioObjectRenderStreamActivationParams params;
+ 
+@@ -184,11 +192,18 @@
+     ULONG ref = InterlockedDecrement(&This->ref);
+     TRACE("(%p) new ref %lu\n", This, ref);
+     if(!ref){
+-        EnterCriticalSection(&This->sa_stream->lock);
++        SpatialAudioStreamImpl *stream = This->sa_stream;
++        BOOL last;
++
++        EnterCriticalSection(&stream->lock);
+         list_remove(&This->entry);
+-        LeaveCriticalSection(&This->sa_stream->lock);
++        last = stream->orphaned && list_empty(&stream->objects);
++        LeaveCriticalSection(&stream->lock);
+ 
+-        ISpatialAudioObjectRenderStream_Release(&This->sa_stream->ISpatialAudioObjectRenderStream_iface);
++        if(last){
++            DeleteCriticalSection(&stream->lock);
++            free(stream);
++        }
+         free(This->buf);
+         free(This);
+     }
+@@ -203,6 +218,11 @@
+     TRACE("(%p)->(%p, %p)\n", This, buffer, bytes);
+ 
+     EnterCriticalSection(&This->sa_stream->lock);
++
++    if(This->sa_stream->released){
++        LeaveCriticalSection(&This->sa_stream->lock);
++        return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
++    }
+ 
+     if(This->sa_stream->update_frames == ~0){
+         LeaveCriticalSection(&This->sa_stream->lock);
+@@ -310,6 +330,15 @@
+     ULONG ref = InterlockedDecrement(&This->ref);
+     TRACE("(%p) new ref %lu\n", This, ref);
+     if(!ref){
++        BOOL last;
++
++        /* Objects do not keep the stream alive: titles release the stream
++         * before its objects, and its audio client and timer thread have to
++         * stop then. */
++        EnterCriticalSection(&This->lock);
++        This->released = TRUE;
++        LeaveCriticalSection(&This->lock);
++
+         IAudioClient_Stop(This->client);
+         if(This->update_frames != ~0 && This->update_frames > 0)
+             IAudioRenderClient_ReleaseBuffer(This->render, This->update_frames, 0);
+@@ -319,9 +348,17 @@
+             ISpatialAudioObjectRenderStreamNotify_Release(This->params.NotifyObject);
+         free((void*)This->params.ObjectFormat);
+         CloseHandle(This->params.EventHandle);
+-        DeleteCriticalSection(&This->lock);
+         ISpatialAudioClient_Release(&This->sa_client->ISpatialAudioClient_iface);
+-        free(This);
++
++        EnterCriticalSection(&This->lock);
++        This->orphaned = TRUE;
++        last = list_empty(&This->objects);
++        LeaveCriticalSection(&This->lock);
++
++        if(last){
++            DeleteCriticalSection(&This->lock);
++            free(This);
++        }
+     }
+     return ref;
+ }
+@@ -516,7 +553,6 @@
+     }
+ 
+     obj->sa_stream = This;
+-    SAORS_AddRef(&This->ISpatialAudioObjectRenderStream_iface);
+ 
+     obj->buf = calloc(This->period_frames, This->sa_client->object_fmtex.Format.nBlockAlign);
+ 

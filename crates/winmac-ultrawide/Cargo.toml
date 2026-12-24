@@ -1,0 +1,18 @@
+[package]
+name = "winmac-ultrawide"
+description = "Ultrawide, 16:10, and arbitrary-resolution support."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The title's shaders are zlib packed (tiles.rs).
+miniz_oxide.workspace = true
+
+[features]
+sitex = []
+
+[lints]
+workspace = true

@@ -1,0 +1,158 @@
+winecoreaudio: count render streams that run dry, and optionally keep a cushion.
+
+An event-driven shared render stream whose client writes exactly one period
+at each event (Wine's spatial audio streams, which the title plays through)
+holds no more than one late wake uses up, and an event the client misses is
+never made up for. When the buffer has less than CoreAudio asks for, the
+callback pads with silence and nothing records it.
+
+This patch counts those callbacks. With WINMAC_AUDIO_DIAG=1 a stream that ran
+dry says so on stderr every 5 s of audio (how often, the frames of silence,
+what it holds, CoreAudio's callback size).
+
+WINMAC_AUDIO_CUSHION_MS=<1..100> (off unless set) makes such a stream wait at
+its start, and again after it ran dry, until that many milliseconds are held
+beyond one callback (or that long has passed), and makes the buffer that much
+longer than the size the client is told, so a full period still fits. It adds
+that much latency. Unset or 0 leaves playback exactly as Wine has it.
+
+Like Wine, this patch is under the LGPL 2.1 or later.
+Applied by tools/macos/build-crossover-wine.sh, after
+coreaudio-follow-default-output.patch.
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -71,6 +71,8 @@
+ #include "unixlib.h"
+ #include "coreaudio_cocoa.h"
+ 
++#define WINMAC_AUDIO_CUSHION_DEFAULT_MS 0
++
+ #if !defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0
+ #define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
+ #endif
+@@ -103,8 +105,43 @@
+     INT32 getbuf_last;
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
++
++    /* A reserve kept in front of CoreAudio for event-driven render streams (see cushion_ms). */
++    UINT32 client_bufsize_frames, cushion_frames, cushion_waited_frames;
++    BOOL cushion_hold;
++    UINT32 underruns, underrun_frames, cb_frames, holds, reported_underruns;
++    UINT64 report_at_frames;
+ };
+ 
++/* An event-driven client that writes one period at each event (Wine's spatial audio streams do) never has
++ * more in the buffer than what one late wake uses up: a missed event is not made up for, so after one the
++ * device finds too little at every callback and pads each with silence, heard as a continuous crackle.
++ * With a cushion, playback of such a stream waits at its start, and again after the buffer ran dry, until
++ * this many milliseconds are held beyond what one callback takes (or that long has passed), and the
++ * buffer is that much longer than the size the client is told, so a full period still fits on top.
++ * WINMAC_AUDIO_CUSHION_MS sets it, 0 to 100; 0 is Wine's own behaviour. */
++static UINT32 cushion_ms(void)
++{
++    const char *env = getenv("WINMAC_AUDIO_CUSHION_MS");
++    char *end;
++    long ms;
++    if(!env || !env[0]) return WINMAC_AUDIO_CUSHION_DEFAULT_MS;
++    ms = strtol(env, &end, 10);
++    if(*end || ms < 0) return WINMAC_AUDIO_CUSHION_DEFAULT_MS;
++    return ms > 100 ? 100 : ms;
++}
++
++/* WINMAC_AUDIO_DIAG=1: every 5 s of audio a render stream that ran dry says how often. */
++static BOOL audio_diag(void)
++{
++    static int on = -1;
++    if(on < 0){
++        const char *env = getenv("WINMAC_AUDIO_DIAG");
++        on = env && !strcmp(env, "1");
++    }
++    return on;
++}
++
+ static const REFERENCE_TIME def_period = 100000;
+ static const REFERENCE_TIME min_period = 50000;
+ 
+@@ -401,7 +438,26 @@
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+-    if(stream->playing){
++    if(stream->playing && stream->cushion_hold){
++        /* Enough for this callback and the cushion, or as much as ever fits, or waited long enough. */
++        UINT32 want = min(nframes + stream->cushion_frames, stream->bufsize_frames - stream->period_frames);
++        if(stream->held_frames >= want || stream->cushion_waited_frames >= want)
++            stream->cushion_hold = FALSE;
++        else if(stream->held_frames)
++            stream->cushion_waited_frames += nframes;
++    }
++
++    if(stream->playing && !stream->cushion_hold){
++        if(stream->held_frames < nframes && stream->written_frames){
++            stream->underruns++;
++            stream->underrun_frames += nframes - stream->held_frames;
++            if(stream->cushion_frames){
++                stream->cushion_hold = TRUE;
++                stream->cushion_waited_frames = 0;
++                stream->holds++;
++            }
++        }
++        stream->cb_frames = nframes;
+         lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+         to_copy_frames = min(nframes, stream->held_frames);
+         to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
+@@ -794,6 +850,13 @@
+     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
+     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
++    stream->client_bufsize_frames = stream->bufsize_frames;
++    if(stream->flow == eRender && params->share == AUDCLNT_SHAREMODE_SHARED &&
++       (stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && cushion_ms()){
++        stream->cushion_frames = muldiv(cushion_ms(), stream->fmt->nSamplesPerSec, 1000);
++        /* The client keeps the size it asked for (one that fills the buffer holds no more than before). */
++        stream->bufsize_frames += stream->cushion_frames + stream->period_frames;
++    }
+ 
+     stream->follow_default = stream->flow == eRender
+         && follow_default_output()
+@@ -1304,7 +1367,7 @@
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+ 
+     os_unfair_lock_lock(&stream->lock);
+-    *params->frames = stream->bufsize_frames;
++    *params->frames = stream->client_bufsize_frames;
+     os_unfair_lock_unlock(&stream->lock);
+     params->result = S_OK;
+     return STATUS_SUCCESS;
+@@ -1434,6 +1497,10 @@
+         params->result = AUDCLNT_E_NOT_STOPPED;
+     else{
+         stream->playing = TRUE;
++        if(stream->cushion_frames){
++            stream->cushion_hold = TRUE;
++            stream->cushion_waited_frames = 0;
++        }
+         params->result = S_OK;
+     }
+ 
+@@ -1611,6 +1678,17 @@
+         stream->written_frames += params->written_frames;
+         stream->getbuf_last = 0;
+ 
++        if(audio_diag() && stream->written_frames >= stream->report_at_frames){
++            if(stream->underruns != stream->reported_underruns)
++                fprintf(stderr, "winmac_coreaudio: stream %p ran dry %u times in the last 5 s (%u in all, %u frames of silence), "
++                        "held %u, callback %u, period %u, cushion %u, waits %u, event-driven %d\n",
++                        stream, stream->underruns - stream->reported_underruns, stream->underruns,
++                        stream->underrun_frames, stream->held_frames, stream->cb_frames, stream->period_frames,
++                        stream->cushion_frames, stream->holds, !!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK));
++            stream->reported_underruns = stream->underruns;
++            stream->report_at_frames = stream->written_frames + 5 * stream->fmt->nSamplesPerSec;
++        }
++
+         params->result = S_OK;
+     }
+ 

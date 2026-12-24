@@ -1,0 +1,5 @@
+# HTTPS Git mirrors the launcher asks for release tags when GitHub does not answer, one per line, in order.
+# A mirror release installs only if its tag is SSH-signed by a key in release-signers.txt.
+https://radicle.blackprism.org/zJS3Mx6qPyW5p3C1YML7S8YDe4v4.git
+https://radicle.jobby.work/zJS3Mx6qPyW5p3C1YML7S8YDe4v4.git
+https://iris.radicle.network/zJS3Mx6qPyW5p3C1YML7S8YDe4v4.git

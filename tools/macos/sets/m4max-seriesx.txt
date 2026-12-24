@@ -1,0 +1,73 @@
+# Optimized Xbox Series X + hardware ray-tracing switch set for Apple M4 Max
+# (Apple GPU family 9, 36 GB+, macOS 26+).
+# Applies to: Apple family 9 (measured on M4 Max 36 GB) and Apple family 10 (measured on M5 Pro 24/48 GB).
+#
+# Use with:
+#   tools/macos/play-seriesx-rt.sh "/path/to/<title executable>.exe"
+# or:
+#   RAYS=1 WINMAC_SET=m4max-seriesx tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+#
+# Any variable set in the environment wins over its line here:
+# - 1080p >30 FPS real rendered (60+ FPS with FG):
+#     WINMAC_OUTPUT=1920x1080 WINMAC_FRAME_RATE=60 tools/macos/play-seriesx-rt.sh "<exe>"
+# - Native 4K (~33 FPS displayed with FG):
+#     WINMAC_OUTPUT=3840x2160 WINMAC_VIRTUAL_4K_UI=0 tools/macos/play-seriesx-rt.sh "<exe>"
+# - If distant trees/buildings blink on M3/M4 (Apple family 9), add WINMAC_WAIT_FOR_CULL=1.
+#
+# Note: WINMAC_METAL_BOUNDS=0 and WINMAC_METAL_IR_YIELD=0 are applied by repro-native.sh
+# only on Apple GPU families 9 and 10 (keeping Apple 9's LOD-bias and sample-NaN-to-zero
+# compatibility flags 0x6be) so Apple families 7 and 8 (M1/M2) keep converter bounds checks
+# and default yield.
+
+# Series X profile routed through MetalFX temporal at 2560x1440 with Virtual 4K UI.
+WINMAC_CONSOLE=series-x
+WINMAC_OUTPUT=2560x1440
+WINMAC_VIRTUAL_4K_UI=1
+WINMAC_UPSCALER=metalfx
+WINMAC_UPSCALER_MODE=balanced
+
+# Inline Metal 4 command queue, exact-box blit coalescing, MetalFX 4 upscaler/FG,
+# Metal 4 pipeline compiler, and macOS 27 compute hints (ignored on macOS <27).
+WINMAC_METAL4_CMD=1
+WINMAC_MTL4_BLIT_COALESCE=2
+WINMAC_MTL4_FX=1
+WINMAC_METAL_MTL4_COMPILER=1
+WINMAC_METAL_FWD_PROGRESS=2
+WINMAC_METAL_CONTENTION_RELIEF=1
+WINMAC_METALFX_FG=1
+WINMAC_METALFX_FG_HITCH_SKIP=1
+
+# Native binary16 ALU + exact unary/compare/cvt, hardware f16 narrowing, fast float/minmax/legacy_mul,
+# LLVM fast-math flags on float DXIL binops, wave64 group skips, and full DXIL cleanup.
+WINMAC_NATIVE_F16=1
+WINMAC_F16_HOST=1
+WINMAC_METAL_F16_RNE=0
+WINMAC_FAST_MATH=1
+WINMAC_FAST_FLUSH=1
+WINMAC_FAST_MINMAX=1
+WINMAC_FAST_LEGACY_MUL=1
+WINMAC_DXIL_FAST_MATH=1
+WINMAC_HALVES_FAST_FIRST=1
+WINMAC_HALVES_GROUP_SKIP=1
+WINMAC_SHADER_CLEAN=1
+WINMAC_METAL_REFLECTION_OPT=1
+WINMAC_SHADOW_26=1
+
+# Targeted compute barriers, enhanced barrier filtering/scoping, and direct indirect compute.
+WINMAC_METAL_SERIAL_COMPUTE=0
+WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90
+WINMAC_METAL_BARRIER_FILTER=1
+WINMAC_METAL_SCOPED_BARRIERS=1
+WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=1
+WINMAC_METAL_SINGLE_CLAMP=1
+
+# CPU, bridge, streaming, and DirectStorage throughput (sized for 36 GB+ Macs).
+WINMAC_METAL_TEX_HEAP_CACHE=1
+WINMAC_METAL_SYNC_SCRATCH=1
+WINMAC_PACKET_REUSE=1
+WINMAC_METAL_HEAP_ASSIST=1
+WINMAC_DSTORAGE_MEMCACHE=1
+WINMAC_DSTORAGE_MEMCACHE_MB=1024
+WINMAC_DSTORAGE_BATCH=1
+WINMAC_HANDLE_FIX=1
+WINMAC_XINPUT_ASYNC=1
