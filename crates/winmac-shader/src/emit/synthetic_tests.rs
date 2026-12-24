@@ -643,6 +643,15 @@ fn a_mask_joined_with_data_at_a_uniform_loop_is_its_number() {
     }
 }
 
+/// The lanes reusing a mask's SGPR as data skip its later read. The other
+/// lanes must still get their original mask bits, rather than a blanket 0.
+#[test]
+fn a_mask_joined_with_dead_scalar_data_preserves_the_live_lanes() {
+    let body = super::mask_join_tests::reused_scalar_mask_body(true);
+    let want: Vec<u32> = (0..32).map(|lane| u32::from((16..24).contains(&lane))).collect();
+    run_permute_cs(false, &body, &want);
+}
+
 /// A lane mask a compare makes inside a region the other lanes skip, joined
 /// with data in the same register on the skip edge (a reused register): the
 /// skipping lanes read 0, their bit of the compare, as on the console. A

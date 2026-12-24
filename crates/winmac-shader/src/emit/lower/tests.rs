@@ -1027,6 +1027,23 @@ fn a_mask_joined_with_data_needs_a_uniform_join() {
 }
 
 #[test]
+fn a_mask_joined_with_dead_scalar_data_can_use_an_arbitrary_bit() {
+    use crate::emit::mask_join_tests::reused_scalar_mask_body;
+    let run = |skip_read| {
+        let mut words = reused_scalar_mask_body(skip_read);
+        words.push(S_ENDPGM);
+        lowers(&words, 1 << 7)
+    };
+    run(true).expect("no lane reads the stale mask");
+    // The original mask includes lanes on the data edge. Without a flag
+    // skipping the read, the earlier no-mask-lane proof cannot take them.
+    let Err(crate::ShaderError::Unsupported { what, .. }) = run(false) else {
+        panic!("a live mask joined with scalar data translated");
+    };
+    assert!(what.contains("lane-mask join"), "{what}");
+}
+
+#[test]
 fn a_scalar_result_needs_no_exec() {
     // s6 is 0 where every lane skips and the saved EXEC where some run:
     // no lane mask at the per-lane join. EXEC taken from it guards only

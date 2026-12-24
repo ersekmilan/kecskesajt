@@ -138,6 +138,12 @@ fn values_parts(p: &Program, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
     }
 }
 
+/// The scalars that are the same in every thread of a group ([`values_parts`]) in a program whose blocks `together` the
+/// whole group runs together.
+pub(crate) fn group_values(p: &Program, io: &io::Io, res: &resource::Resources, together: &[bool]) -> Set<Value> {
+    values_parts(p, &ValuesCtx::new_parts(p, io, res), together)
+}
+
 /// [`values_parts`] with `joins` taken as group values.
 fn values_with_parts(p: &Program, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
     let mut same: Set<Value> = joins

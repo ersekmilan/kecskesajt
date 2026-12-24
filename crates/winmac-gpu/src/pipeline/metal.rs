@@ -48,7 +48,7 @@ pub(crate) struct Raster {
     pub(crate) clip: u64,
     /// Opaque scene geometry the title draws with conservative rasterization (three or more colour targets
     /// and depth, no blending, stencil off or only keep, zero or replace): overhead wires and rails, which
-    /// `WINMAC_WIRE_OVERLAY` draws again after the upscale ([`scene_wire`]).
+    /// `WINMAC_WIRE_OVERLAY` draws again at output resolution ([`scene_wire`]).
     pub(crate) scene_wire: bool,
 }
 
@@ -69,6 +69,9 @@ pub(crate) struct MetalPipeline {
     /// A pipeline with a geometry program: its draw sizes. Its vertex
     /// program's arguments go to the object stage.
     pub(crate) geometry: Option<GeometrySizes>,
+    /// `WINMAC_CONSERVATIVE_GRID`: the geometry program stands in for conservative rasterization
+    /// ([`conservative_grid`]). The same pipeline without it, for draws that are no triangle lists.
+    pub(crate) grid_plain: Option<Handle>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -86,11 +89,20 @@ pub(crate) struct MetalPipeline {
     /// Emit a compute memory barrier immediately after dispatching this pipeline
     /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
     pub(crate) barrier_after: bool,
+    /// Its programs may write title memory or unordered access views.
+    pub(crate) writes: bool,
     /// `WINMAC_WIRE_OVERLAY`: a wire pipeline's first program, for its overlay variant
     /// ([`MetalPipeline::wire_overlay`]); taken when that is made.
     #[cfg_attr(not(windows), allow(dead_code))]
     overlay_src: std::sync::Mutex<Option<Box<OverlaySrc>>>,
     overlay: std::sync::OnceLock<Option<Handle>>,
+    /// `WINMAC_RAIN_LAYER` ([`MetalPipeline::drops`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    drops: std::sync::OnceLock<Option<Handle>>,
+    /// Compute shader reads the resource heap and uses inline ray queries.
+    pub(crate) heap_ray_queries: bool,
+    /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
+    pub(crate) heap_only_rtas: bool,
 }
 
 /// A wire pipeline's first program (a container with its root signature), made again with the bridge's
@@ -118,6 +130,40 @@ fn scene_wire(g: &GraphicsState, blend: &D3D12_BLEND_DESC, stencil_on: bool) -> 
         && (!stencil_on || [&d.FrontFace, &d.BackFace].iter().all(|f| replay_safe_stencil(f)))
         && (0..(g.targets.NumRenderTargets as usize).min(8))
             .all(|i| !blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool())
+}
+
+/// `WINMAC_CONSERVATIVE_GRID=1`: programs that bin volumes into a grid get every cell a volume touches.
+///
+/// The title draws a box for each light and fog volume into its view-space grids, one pixel a cell (35x20
+/// at 1120x624), with conservative rasterization and no target: the pixel program tests its cell against the
+/// volume and sets the volume's bit in the cell's mask. Apple GPUs have no conservative rasterization, so a
+/// cell whose centre a box missed never ran, and the volume was gone from all of the cell's 32x32 pixels: a
+/// lamp's light cut off at the cell's edge, coming and going as the camera's jitter moved the box.
+///
+/// Such pipelines (conservative, a triangle vertex program without an input layout, no colour, depth or
+/// stencil target, a pixel program whose inputs are all flat) draw through
+/// [`winmac_shader::emit::conservative_gs`]. Read once.
+fn conservative_grid_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_CONSERVATIVE_GRID"))
+}
+
+/// Whether a pipeline with rasterizer state `r` and targets `t` draws volumes into a grid: conservative
+/// triangles of a vertex program without an input layout, and no target.
+fn volume_draw(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize) -> bool {
+    r.ConservativeRaster.0 != 0
+        && r.FillMode != D3D12_FILL_MODE_WIREFRAME
+        && vertex
+        && inputs == 0
+        && t.topology == 3
+        && t.colors.iter().all(|&c| c == 0)
+        && t.depth == 0
+        && t.stencil == 0
+}
+
+/// [`volume_draw`] with a pixel program that runs the same over the grid's rectangles ([`conservative_grid_on`]).
+fn conservative_grid(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize, pixel: Option<&[u8]>) -> bool {
+    volume_draw(r, t, vertex, inputs) && pixel.is_some_and(winmac_shader::emit::only_flat_inputs)
 }
 
 /// The parts of a render pipeline that is made again for other target formats.
@@ -196,6 +242,7 @@ impl Drop for MetalPipeline {
     fn drop(&mut self) {
         let mut made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
         made.extend(self.overlay.get().copied().flatten());
+        made.extend(self.grid_plain);
         for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
                 #[cfg(windows)]
@@ -402,7 +449,7 @@ fn wire_overlay_on() -> bool {
 
 impl MetalPipeline {
     /// `WINMAC_WIRE_OVERLAY`: this wire pipeline's first program with the bridge's coverage fragment program,
-    /// drawing into one `R16Float` target with additive blending; made at its first replay.
+    /// drawing into the coverage and wire depth targets; made at its first use.
     #[cfg(windows)]
     pub(crate) fn wire_overlay(&self) -> Option<Handle> {
         if let Some(h) = self.overlay.get() {
@@ -435,6 +482,35 @@ impl MetalPipeline {
         };
         let _ = self.overlay.set(h);
         h
+    }
+
+    /// `WINMAC_RAIN_LAYER`: it draws the refraction or the colour of raindrops, and has a pipeline into the layer.
+    #[cfg(windows)]
+    pub(crate) fn rain_layer(&self) -> bool {
+        !self.compute && self.stages.iter().any(|(s, _)| crate::metal::rain_layer::drops(&s.hash)) && self.drops().is_some()
+    }
+
+    /// The pipeline `WINMAC_RAIN_LAYER` draws this one's drops with: its two programs into the layer, with its depth.
+    #[cfg(windows)]
+    pub(crate) fn drops(&self) -> Option<Handle> {
+        *self.drops.get_or_init(|| {
+            let src = self.variant_src.as_ref().filter(|s| s.geometry.is_none() && !s.mesh && s.inputs.is_empty() && s.containers.len() > 1)?;
+            let started = std::time::Instant::now();
+            let Some(targets) = crate::metal::rain_layer::targets(&src.targets) else {
+                tracing::warn!(blend = format_args!("{:#x}", src.targets.blend[0]), "WINMAC_RAIN_LAYER: drops that blend another way stay in the scene");
+                return None;
+            };
+            match crate::metal::metal()?.render_pipeline(Program::Vertex(&src.containers[0]), Some(&src.containers[1]), &targets, &[]) {
+                Ok(p) => {
+                    tracing::info!(ms = started.elapsed().as_millis() as u64, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer made");
+                    Some(p.handle)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer refused");
+                    None
+                }
+            }
+        })
     }
 
     /// Whether this pipeline's draws are kept for `WINMAC_WIRE_OVERLAY` (it has, or may still get, an overlay
@@ -625,6 +701,11 @@ impl MetalPipeline {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
+                    let heap_ray_queries = host[0].0.heap && host[0].0.uses_ray_queries();
+                    let structure_slots = winmac_shader::emit::queries::SLOT_STRUCTURE
+                        ..winmac_shader::emit::queries::SLOT_STRUCTURE + winmac_shader::emit::queries::STRUCTURES;
+                    let heap_only_rtas =
+                        heap_ray_queries && !host[0].0.root_srvs.iter().any(|s| structure_slots.contains(s));
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -635,14 +716,19 @@ impl MetalPipeline {
                     layout,
                     stages,
                     geometry: None,
+                    grid_plain: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
                     variant_src: None,
                     variants: Default::default(),
                     barrier_after,
+                    writes: true,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
+                    drops: Default::default(),
+                    heap_ray_queries,
+                    heap_only_rtas,
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -685,6 +771,22 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        // `WINMAC_CONSERVATIVE_GRID`: the geometry shader that covers every cell a volume touches.
+        let grid = geometry.is_none()
+            && conservative_grid_on()
+            && conservative_grid(&g.rasterizer, &targets, stages[0].1 == Visibility::Vertex, inputs.len(), host.get(1).map(|(ps, _)| ps.dxil.as_slice()));
+        let geometry = if grid {
+            let culled = match raster.cull {
+                1 => winmac_shader::emit::Culled::Front,
+                2 => winmac_shader::emit::Culled::Back,
+                _ => winmac_shader::emit::Culled::None,
+            };
+            winmac_shader::emit::conservative_gs(&host[0].0.dxil, culled, raster.winding == 1)
+                .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "WINMAC_CONSERVATIVE_GRID: no geometry shader; drawn as before"))
+                .ok()
+        } else {
+            geometry
+        };
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
@@ -726,6 +828,37 @@ impl MetalPipeline {
             }),
             None => m.render_pipeline(first, fragment, &targets, &inputs),
         };
+        // The same pipeline without the grid's geometry shader: for draws that are no triangle lists, and in its
+        // place where Metal refuses it.
+        let mut grid_plain = None;
+        let mut geometry = geometry;
+        let mut geometry_bytes = geometry_bytes;
+        let result = if grid && geometry.is_some() {
+            match (result, m.render_pipeline(Program::Vertex(&containers[0]), fragment, &targets, &inputs)) {
+                (Ok(p), Ok(plain)) => {
+                    grid_plain = Some(plain.handle);
+                    tracing::info!(?shaders, cull = raster.cull, "WINMAC_CONSERVATIVE_GRID: draws into every cell its volumes touch");
+                    Ok(p)
+                }
+                (Err(e), Ok(plain)) => {
+                    if crate::metal::not_cached() {
+                        return None;
+                    }
+                    tracing::warn!(error = %e, ?shaders, "WINMAC_CONSERVATIVE_GRID: refused; drawn as before");
+                    geometry = None;
+                    geometry_bytes = None;
+                    Ok(plain)
+                }
+                (made, Err(e)) => {
+                    if let Ok(p) = made {
+                        m.release(p.handle);
+                    }
+                    Err(e)
+                }
+            }
+        } else {
+            result
+        };
         let pipeline = match result {
             Ok(p) => p,
             Err(_) if crate::metal::not_cached() => return None,
@@ -754,7 +887,7 @@ impl MetalPipeline {
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
         let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty() && !prebuild)
             .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology }));
-        Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
+        let made = count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
             handle: pipeline.handle,
@@ -764,6 +897,7 @@ impl MetalPipeline {
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
+            grid_plain,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -777,9 +911,19 @@ impl MetalPipeline {
             }),
             variants: Default::default(),
             barrier_after: false,
+            writes,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
-        }))
+            drops: Default::default(),
+            heap_ray_queries: false,
+            heap_only_rtas: false,
+        });
+        // `WINMAC_RAIN_LAYER`: the drops' pipeline into the layer with the title's own, not at the first rain.
+        #[cfg(windows)]
+        if crate::metal::rain_layer::on() {
+            made.rain_layer();
+        }
+        Some(made)
     }
 }
 
@@ -892,6 +1036,32 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    /// Volumes binned into a grid: conservative, no target, a vertex program without an input layout. Wires (three
+    /// colour targets) and anything with a target keep their own path, and so does a program whose inputs can't be read.
+    #[test]
+    fn only_conservative_draws_without_targets_bin_volumes() {
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let (t, ..) = graphics(&g).unwrap();
+        let mut r = g.rasterizer;
+        assert!(!conservative_grid(&r, &t, true, 0, Some(b"")), "not conservative");
+        r.ConservativeRaster.0 = 1;
+        assert!(!conservative_grid(&r, &t, true, 0, None), "no pixel program");
+        assert!(!conservative_grid(&r, &t, true, 0, Some(b"")), "inputs not readable");
+        assert!(volume_draw(&r, &t, true, 0));
+        assert!(!volume_draw(&r, &t, false, 0), "a mesh program");
+        assert!(!volume_draw(&r, &t, true, 1), "an input layout");
+        for change in [
+            |t: &mut RenderTargets| t.colors[2] = mtl::RGBA8_UNORM,
+            |t: &mut RenderTargets| t.depth = mtl::DEPTH32_FLOAT_STENCIL8,
+            |t: &mut RenderTargets| t.topology = 1,
+        ] {
+            let (mut other, ..) = graphics(&g).unwrap();
+            change(&mut other);
+            assert!(!volume_draw(&r, &other, true, 0));
+        }
     }
 
     #[test]

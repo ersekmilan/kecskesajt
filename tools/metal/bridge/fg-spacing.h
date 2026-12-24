@@ -15,6 +15,38 @@ static int spacing_active(int active, double interval)
     return interval >= (active ? 0.042 : 0.046);
 }
 
+// Holding the real frame back lengthens the interval spacing_active looks at,
+// so once on it could keep itself on: frames of 32 to 40 ms of GPU work stayed
+// at 50 ms (20 FPS, #250, #453). When the GPU needs clearly less than the
+// interval, spacing is left out for a moment. If the frames then come faster
+// it stays off, else something other than spacing is slow and it returns.
+enum { SPACING_SETTLE = 30, SPACING_TRIAL = 30, SPACING_AGAIN = 1200 };
+typedef struct {
+    int on, trial, wait;
+} SpacingGate;
+
+static int spacing_gate(SpacingGate *g, double interval, double gpu)
+{
+    if (g->trial) {
+        if (!spacing_active(1, interval)) g->trial = 0;
+        else if (!--g->trial) {
+            g->on = 1;
+            g->wait = SPACING_AGAIN;
+        }
+        return g->on;
+    }
+    int was = g->on;
+    g->on = spacing_active(was, interval);
+    if (!g->on) return 0;
+    if (!was) g->wait = SPACING_SETTLE;
+    if (g->wait) --g->wait;
+    else if (gpu > 0 && gpu < 0.85 * interval) {
+        g->on = 0;
+        g->trial = SPACING_TRIAL;
+    }
+    return g->on;
+}
+
 static void spacing_sample(FGSpacing *s, unsigned long long epoch, unsigned long long frame,
                            double target, double generated, double real)
 {

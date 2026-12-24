@@ -1839,38 +1839,11 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
 fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<super::Wrapped> {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
-    };
-    let end = at.saturating_add(len);
-    let mut changed = Vec::new();
-    let mut here = at;
-    while here < end {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a query of our own address space.
-        if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
-        }
-        let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
-        if info.State == MEM_COMMIT && info.Protect != PAGE_READWRITE && info.Protect != PAGE_EXECUTE_READWRITE {
-            let mut old = 0;
-            // SAFETY: committed title memory, given its protection back below.
-            if unsafe { VirtualProtect(here as *const _, region_end - here, PAGE_READWRITE, &mut old) } != 0 {
-                changed.push((here, region_end - here, old));
-            }
-        }
-        here = region_end.max(here + 1);
-    }
-    let made = if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) };
-    for (from, bytes, old) in changed {
-        let mut was = 0;
-        // SAFETY: as above.
-        unsafe { VirtualProtect(from as *const _, bytes, old, &mut was) };
-        // Any CPU write that landed while the page was temporarily read-write
-        // did not fault into `watch`; mark trackers over the range dirty.
-        crate::watch::notify_written(from, bytes);
-    }
-    made
+    // Read-only pages (the write watch's guards among them) are writable
+    // while the wrap is made, and given back what the watch decides then.
+    crate::watch::writable_while(at, len, || {
+        if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) }
+    })
 }
 
 /// Taken shared while a heap slot is built from title memory (the wrap

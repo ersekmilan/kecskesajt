@@ -30,6 +30,9 @@ pub(crate) mod texture;
 // `WINMAC_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
 #[cfg(windows)]
 pub(crate) mod wire_overlay;
+// `WINMAC_RAIN_LAYER`: falling rain goes over the picture after the upscale.
+#[cfg(windows)]
+pub(crate) mod rain_layer;
 #[cfg(all(test, windows))]
 mod tests;
 
@@ -50,7 +53,7 @@ use bridge::{
 };
 #[cfg(windows)]
 use bridge::{
-    LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
+    DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
 };
 #[cfg(windows)]
 pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
@@ -143,6 +146,16 @@ pub(crate) fn metal() -> Option<&'static Metal> {
             }
         })
         .as_ref()
+}
+
+/// What HDR10 output can show on the connected screens (`WINMAC_HDR`,
+/// `crate::hdr`), or `None` without the Metal backend.
+#[cfg(windows)]
+pub(crate) fn hdr_display() -> Option<DisplayArgs> {
+    let mut a = DisplayArgs::default();
+    // SAFETY: the entry's struct.
+    unsafe { metal()?.bridge.call(Call::HdrDisplay, &mut a) };
+    Some(a)
 }
 
 /// Words the library writes: the last serial the GPU finished, and how many
@@ -662,14 +675,16 @@ impl Metal {
 
     /// `WINMAC_WIRE_OVERLAY`: a vertex (or, with `mesh`, a mesh) program (a DXIL container carrying its
     /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
-    /// one `R16Float` target with additive blending, no depth.
+    /// an `R16Float` target with additive blending, an `R32Float` one that keeps the most, no depth.
     #[cfg(windows)]
     pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
         let one = 1; // MTLBlendFactorOne
         let mut colors = [0; 8];
         colors[0] = format::mtl::R16_FLOAT;
+        colors[1] = format::mtl::R32_FLOAT;
         let mut blend = [0; 8];
         blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
+        blend[1] = blend_word(true, [one, one, 4], [one, one, 4], 15); // MTLBlendOperationMax
         let mut a = bridge::GraphicsArgs {
             kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
             first: first.as_ptr() as u64,
@@ -1108,8 +1123,9 @@ impl Metal {
     }
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
-    /// height) when known, in WinMac's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
+    /// height) when known, in WinMac's window. `pq`: the plane is the title's
+    /// HDR10 picture (`WINMAC_HDR`), shown as it is on the HDR10 layer.
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -1130,6 +1146,7 @@ impl Metal {
             overlay,
             pipes_left: crate::pipeline::making(),
             pipes_done: crate::pipeline::made_so_far(),
+            pq: u64::from(pq),
             ..Default::default()
         };
         // SAFETY: the entry's struct.

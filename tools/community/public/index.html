@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinMac community configs</title>
+<style>
+  :root { color-scheme: dark; --bg: #0f1214; --panel: #171c1f; --line: #263036; --text: #e6ecef; --dim: #93a1a8; --mint: #5fd3b5; --amber: #f0a64a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .lede { color: var(--dim); margin: 0 0 22px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; }
+  select, input, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--mint); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }
+  .card:target { border-color: var(--mint); }
+  .head { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; }
+  .name { font-size: 18px; font-weight: 650; }
+  .by { color: var(--dim); font-size: 13px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .pill { font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 99px; border: 1px solid; }
+  .hw { color: var(--mint); border-color: color-mix(in srgb, var(--mint) 45%, transparent); }
+  .ram { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, transparent); }
+  .ok { color: #8fb8ff; border-color: #8fb8ff66; }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-all; background: #0b0e10; border-radius: 8px; padding: 10px; font: 12px/1.5 ui-monospace, Menlo, monospace; }
+  .note { color: var(--dim); margin: 10px 0 0; }
+  .empty { color: var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <h1>WinMac community configs</h1>
+  <p class="lede">Launch settings shared by players, by Mac. Open the WinMac app → Presets to apply one, upload your own or prefer the ones that work for you. Here you can copy the switch line to paste in front of a launch script.</p>
+  <div class="bar">
+    <select id="sort" aria-label="Sort">
+      <option value="preferred">Preferred by people</option>
+      <option value="new">Newest</option>
+      <option value="match">Closest to my Mac</option>
+    </select>
+    <select id="chip" aria-label="Chip">
+      <option value="">Any chip</option>
+    </select>
+    <select id="ram" aria-label="Memory">
+      <option value="">Any memory</option>
+      <option>8</option><option>16</option><option>18</option><option>24</option><option>32</option><option>36</option><option>48</option><option>64</option><option>96</option><option>128</option>
+    </select>
+  </div>
+  <div id="list"><p class="empty">Loading…</p></div>
+</main>
+<script>
+const chips = [];
+for (const n of [1, 2, 3, 4, 5]) for (const t of ["", " Pro", " Max", " Ultra"]) chips.push(`M${n}${t}`);
+const chipSel = document.getElementById("chip");
+for (const c of chips) chipSel.append(new Option(c, c));
+const family = (chip) => { const n = +(/^M(\d+)/.exec(chip) || [])[1]; return !n ? "" : n === 1 ? 7 : n === 2 ? 8 : n <= 4 ? 9 : 10; };
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+async function load() {
+  const sort = document.getElementById("sort").value, chip = chipSel.value, ram = document.getElementById("ram").value;
+  const q = new URLSearchParams({ sort, limit: "100" });
+  if (chip) { q.set("chip", chip); q.set("family", family(chip)); q.set("onlyFamily", "1"); }
+  if (ram) { q.set("ram", ram); q.set("onlyRam", "1"); }
+  if (sort === "match" && !chip && !ram) q.set("sort", "preferred");
+  const list = document.getElementById("list");
+  try {
+    const res = await fetch(`/v1/configs?${q}`);
+    const { configs } = await res.json();
+    list.replaceChildren();
+    if (!configs.length) { list.append(el("p", "empty", "No configs match yet.")); return; }
+    for (const c of configs) list.append(card(c));
+    if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  } catch {
+    list.replaceChildren(el("p", "empty", "Could not load the configs. Try again later."));
+  }
+}
+
+function card(c) {
+  const box = el("section", "card"); box.id = c.id;
+  const head = el("div", "head");
+  const left = el("div");
+  left.append(el("div", "name", c.name));
+  const age = Math.max(0, Math.round((Date.now() - Date.parse(c.createdAt)) / 86400000));
+  left.append(el("div", "by", `${c.author ? "shared by " + c.author + " · " : ""}${age === 0 ? "today" : age + " d ago"} · ${c.prefers} prefer${c.prefers === 1 ? "" : "s"}`));
+  const copy = el("button", null, "Copy line");
+  copy.onclick = async () => { await navigator.clipboard.writeText(c.line); copy.textContent = "Copied"; setTimeout(() => (copy.textContent = "Copy line"), 1500); };
+  head.append(left, copy);
+  const pills = el("div", "pills");
+  pills.append(el("span", "pill hw", c.hardware.chip ?? "All Macs"));
+  pills.append(el("span", "pill ram", c.hardware.ramGB ? `${c.hardware.ramGB} GB` : "Any RAM"));
+  if (c.hardware.macos) pills.append(el("span", "pill hw", `macOS ${c.hardware.macos}`));
+  if (c.fps) pills.append(el("span", "pill ram", `${c.fps} fps`));
+  if (c.verified) pills.append(el("span", "pill ok", "Maintainer tested"));
+  box.append(head, pills, el("pre", null, c.line));
+  if (c.note) box.append(el("p", "note", c.note));
+  return box;
+}
+
+for (const id of ["sort", "chip", "ram"]) document.getElementById(id).onchange = load;
+load();
+</script>
+</body>
+</html>

@@ -13,16 +13,20 @@ use windows::core::{Result, s};
 /// Whether the pass runs: `WINMAC_PRESENT_COMPOSITE=1` or `=0` says so;
 /// unset, on for a Series S, whose picture is plane 1 under a 1920x1080
 /// overlay with the HUD: without the pass the window showed the overlay
-/// alone, the world black.
+/// alone, the world black. Also on, unset, with HDR10 output (`WINMAC_HDR`):
+/// the title then hands its UI in a plane of its own beside the HDR10 scene.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| wanted_by(std::env::var("WINMAC_PRESENT_COMPOSITE").ok().as_deref(), crate::console::current()))
+    *ON.get_or_init(|| {
+        let value = std::env::var("WINMAC_PRESENT_COMPOSITE").ok();
+        wanted_by(value.as_deref(), crate::console::current(), value.is_none() && crate::hdr::display_info().is_some())
+    })
 }
 
-fn wanted_by(value: Option<&str>, console: crate::console::Console) -> bool {
+fn wanted_by(value: Option<&str>, console: crate::console::Console, hdr: bool) -> bool {
     match value {
         Some(v) => v == "1",
-        None => console == crate::console::Console::SeriesS,
+        None => console == crate::console::Console::SeriesS || hdr,
     }
 }
 
@@ -561,9 +565,15 @@ mod wanted_tests {
 
     #[test]
     fn on_by_default_on_series_s_only_and_the_switch_wins() {
-        assert!(wanted_by(None, Console::SeriesS));
-        assert!(!wanted_by(None, Console::SeriesX));
-        assert!(wanted_by(Some("1"), Console::SeriesX));
-        assert!(!wanted_by(Some("0"), Console::SeriesS));
+        assert!(wanted_by(None, Console::SeriesS, false));
+        assert!(!wanted_by(None, Console::SeriesX, false));
+        assert!(wanted_by(Some("1"), Console::SeriesX, false));
+        assert!(!wanted_by(Some("0"), Console::SeriesS, false));
+    }
+
+    #[test]
+    fn on_by_default_with_hdr10_output_and_the_switch_still_wins() {
+        assert!(wanted_by(None, Console::SeriesX, true));
+        assert!(!wanted_by(Some("0"), Console::SeriesX, true));
     }
 }

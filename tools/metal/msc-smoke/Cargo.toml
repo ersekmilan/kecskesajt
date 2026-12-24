@@ -1,0 +1,16 @@
+[package]
+name = "msc-smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Emits one GFX10 compute program as DXIL with winmac-shader, converts it with Metal Shader Converter under our host root signature, and describes the top-level argument buffer for the PE-side test (crates/winmac-metal-proto/examples/msc_smoke.rs)."
+
+[dependencies]
+winmac-shader = { path = "../../../crates/winmac-shader" }
+
+# The Wine side of run-mesh.sh (examples/native_mesh.rs, built for x86_64-pc-windows-gnullvm).
+[target.'cfg(windows)'.dev-dependencies]
+winmac-metal-proto = { path = "../../../crates/winmac-metal-proto" }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_Foundation"] }
+
+[workspace]

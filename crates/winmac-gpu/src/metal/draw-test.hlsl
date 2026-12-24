@@ -62,6 +62,16 @@ Dual ps_dual(V v)
     return d;
 }
 
+// A drop's pixel program: its light, and how much it lets through of what is behind it (four stripes of 16 pixels).
+Dual ps_drop(V v)
+{
+    static const float through[4] = { 0.95, 0.98, 1.0, 0.2 };
+    Dual d;
+    d.first = colour;
+    d.second = through[uint(v.position.x) / 16 & 3].xxxx;
+    return d;
+}
+
 // An input layout: positions from vertex buffer slot 0 (Metal's vertex fetch).
 V vs_input(float2 position : POSITION)
 {

@@ -7,7 +7,8 @@
 //! streams in. Knowing where the title uses these stores is the
 //! first step to patching them so tracking can come back on. The scan
 //! reads bytes, not decoded instructions, so a match inside another
-//! instruction's bytes is possible, though rare.
+//! instruction's bytes is possible, though rare: the forms whose VEX.vvvv
+//! is reserved are checked for it ([`decode`]).
 
 use winmac_pe::ImageInfo;
 use winmac_pe::layout::section_flags;
@@ -36,7 +37,16 @@ pub enum MaskedKind {
 /// The masked store whose encoding starts at `at`, if one does: a
 /// three-byte VEX prefix (`c4`) in the 0F38 map with the 66 prefix, then
 /// opcode 8e (`vpmaskmov`, W picks d or q), 2e (`vmaskmovps`) or 2f
-/// (`vmaskmovpd`), and a memory operand.
+/// (`vmaskmovpd`), and a memory operand; or in the 0F3A map opcode 1d
+/// (`vcvtps2ph`), 19 (`vextractf128`) or 39 (`vextracti128`) with a memory
+/// operand.
+///
+/// The 0F3A forms have no second source, so their VEX.vvvv must be 1111
+/// (any other value is an undefined opcode): a match with another vvvv is
+/// not an instruction but bytes inside one, and is left alone. One such
+/// match was found in a title, in the immediates of two `mov r32, imm32`:
+/// patched, it broke the function and the title hung once the function
+/// ran.
 fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
     let &[c4, b1, b2, opcode, modrm] = code.get(at..at + 5)? else {
         return None;
@@ -45,14 +55,16 @@ fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
         return None;
     }
     let w = b2 & 0x80 != 0;
+    // VEX.vvvv as encoded: an unused one is stored as 1111.
+    let no_vvvv = b2 & 0x78 == 0x78;
     let kind = match (b1 & 0x1f, opcode) {
         (2, 0x8e) if w => MaskedKind::Vpmaskmovq,
         (2, 0x8e) => MaskedKind::Vpmaskmovd,
         (2, 0x2e) => MaskedKind::Vmaskmovps,
         (2, 0x2f) => MaskedKind::Vmaskmovpd,
-        (3, 0x1d) if !w => MaskedKind::Vcvtps2ph,
-        (3, 0x19) if !w && b2 & 4 != 0 => MaskedKind::Vextractf128,
-        (3, 0x39) if !w && b2 & 4 != 0 => MaskedKind::Vextracti128,
+        (3, 0x1d) if !w && no_vvvv => MaskedKind::Vcvtps2ph,
+        (3, 0x19) if !w && b2 & 4 != 0 && no_vvvv => MaskedKind::Vextractf128,
+        (3, 0x39) if !w && b2 & 4 != 0 && no_vvvv => MaskedKind::Vextracti128,
         _ => return None,
     };
     Some((kind, b2 & 4 != 0))
@@ -186,6 +198,21 @@ mod tests {
             decode(&[0xc4, 0xe2, 0x45, 0x2f, 0x08], 0),
             Some((MaskedKind::Vmaskmovpd, true))
         );
+    }
+
+    #[test]
+    fn unmasked_forms_need_vvvv_1111() {
+        // vextracti128 [rcx], ymm7, 1 (vvvv 1111: 7d).
+        assert_eq!(decode(&[0xc4, 0xe3, 0x7d, 0x39, 0x39, 0x01], 0), Some((MaskedKind::Vextracti128, true)));
+        assert_eq!(decode(&[0xc4, 0xe3, 0x7d, 0x19, 0x39, 0x01], 0), Some((MaskedKind::Vextractf128, true)));
+        assert_eq!(decode(&[0xc4, 0xe3, 0x7d, 0x1d, 0x39, 0x00], 0), Some((MaskedKind::Vcvtps2ph, true)));
+        // The bytes of `mov eax, 396dc3c4h; mov ecx, 0ae64642ch` from their
+        // second byte on look like `vextracti128 [rcx+disp32], ymm7, 0fh`
+        // with vvvv 1101: not an instruction. Patching it hung a title.
+        let movs = [0xb8, 0xc4, 0xc3, 0x6d, 0x39, 0xb9, 0x2c, 0x64, 0x64, 0xae, 0x0f, 0x45, 0xc8];
+        assert_eq!(decode(&movs, 1), None);
+        assert_eq!(decode(&[0xc4, 0xe3, 0x6d, 0x19, 0x39, 0x01], 0), None);
+        assert_eq!(decode(&[0xc4, 0xe3, 0x75, 0x1d, 0x39, 0x00], 0), None);
     }
 
     #[test]

@@ -26,6 +26,14 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`NEED`]: a guarded write chooses between the new value and the
+//!   register's old one; where everything that reads the result runs under
+//!   the guard, it is the new value, and what made the old one goes too.
+//!   The conditions left are made once each, without the terms already
+//!   known where they are read ([`need`]).
+//! - [`MEET`]: the group does not meet at a barrier to hand over what
+//!   nothing reads, or to go round code together that each thread can go
+//!   round by itself ([`meet`]).
 //!
 //! Which passes run is `emit::Options::shader_clean`
 //! (`WINMAC_SHADER_CLEAN=1`, `WINMAC_SHADER_CLEAN_PASSES`), part of the
@@ -43,6 +51,14 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+#[cfg(test)]
+mod group;
+mod logic;
+mod meet;
+#[cfg(test)]
+mod meet_tests;
+mod need;
+mod same;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -62,8 +78,13 @@ pub const LOADS: u32 = 16;
 /// One read for one place of the host's own tables (`Module::host_tables`) wherever an earlier one reaches,
 /// not only within a block: nothing a shader runs stores there. Works through [`REUSE`].
 pub const TABLES: u32 = 32;
+/// Old values nothing reads: a guarded write keeps the register's old value where its guard fails, and a
+/// join brings it along; where every reader runs under the guard, it goes ([`need`]).
+pub const NEED: u32 = 64;
+/// Meetings of the thread group at a barrier that nothing needs ([`meet`]).
+pub const MEET: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET;
 /// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
 /// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
 pub const ALL: u32 = MODULE & !TABLES;
@@ -208,21 +229,35 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
-            // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
-            for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
-                }
-                if !changed {
-                    break;
+        // First: what the lowering noted of its hand-overs names values as it made them.
+        if passes & MEET != 0 {
+            self.meet();
+        }
+        // Without the old values, more of what is left is the same, and
+        // conditions merged settle more of the guards.
+        for _ in 0..3 {
+            if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+                // Values merged in one round can make two joins the same in
+                // the next (a loop's registers that only go round), and a
+                // branch that goes one way leaves blocks with one way in.
+                for _ in 0..4 {
+                    let mut changed = self.merge(passes);
+                    if passes & FOLD != 0 {
+                        changed |= self.prune();
+                    }
+                    if !changed {
+                        break;
+                    }
                 }
             }
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+            if passes & NEED == 0 || !self.drop_unneeded() {
+                break;
+            }
         }
-        if passes & DEAD != 0 {
+        if passes & NEED != 0 && passes & DEAD != 0 {
             self.drop_dead();
         }
     }
@@ -1631,6 +1666,204 @@ mod tests {
         m.write();
     }
 
+    #[test]
+    fn a_guarded_write_loses_the_old_value_nobody_reads() {
+        for read_after in [false, true] {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        reads,
+                        writes,
+                        ..
+                    },
+                x,
+                y,
+                c,
+                then,
+                join,
+                ..
+            } = diamond();
+            let three = m.i32(3);
+            let old = m.call(b, reads, vec![three, three]);
+            let new = m.select(b, c, x, old);
+            m.call(then, writes, vec![new, y]);
+            if read_after {
+                m.call(join, writes, vec![new, y]);
+            }
+            m.optimise(DEAD | NEED);
+            if read_after {
+                assert_eq!(stores(&m, join), [[new, y]]);
+                assert_eq!(body(&m, b), 5);
+            } else {
+                assert_eq!(stores(&m, then), [[x, y]]);
+                assert_eq!(body(&m, b), 3, "two reads and the condition");
+            }
+            m.write();
+        }
+    }
+
+    #[test]
+    fn a_join_brings_no_old_value_along_that_nobody_reads() {
+        let Diamond {
+            k:
+                Kit {
+                    mut m,
+                    b,
+                    reads,
+                    writes,
+                    ..
+                },
+            x,
+            y,
+            c,
+            then,
+            other,
+            join,
+        } = diamond();
+        let i32t = m.int(32);
+        let three = m.i32(3);
+        let old = m.call(b, reads, vec![three, three]);
+        let new = m.call(then, reads, vec![x, y]);
+        let p = m.phi(join, i32t);
+        m.set_phi(p, vec![(new, then), (old, other)]);
+        // Read behind the same condition again.
+        let (inner, out) = (m.new_block(), m.new_block());
+        m.terminate(join, Term::CondBr(c, inner, out));
+        m.call(inner, writes, vec![p, y]);
+        m.terminate(inner, Term::Br(out));
+        m.terminate(out, Term::Ret);
+        m.optimise(DEAD | NEED);
+        assert_eq!(stores(&m, inner), [[p, y]]);
+        assert_eq!(body(&m, b), 3, "two reads and the condition");
+        let nothing = m.undef(i32t);
+        let V::Inst(p) = p else { unreachable!() };
+        let Op::Phi(incoming) = &m.insts[p as usize].op else {
+            panic!("a join")
+        };
+        assert_eq!(incoming[..], [(new, then), (nothing, other)]);
+        m.write();
+    }
+
+    #[test]
+    fn what_a_neighbour_or_a_divisor_reads_stays() {
+        // sin; ddx (coarse): the lanes beside this one read its operand,
+        // where their own condition holds.
+        for (code, goes) in [(13, true), (83, false)] {
+            let Diamond {
+                k: Kit {
+                    mut m, b, writes, ..
+                },
+                x,
+                y,
+                c,
+                then,
+                ..
+            } = diamond();
+            let i32t = m.int(32);
+            let unary = m.func_ty(i32t, vec![i32t, i32t]);
+            let unary = m.function("dx.op.unary.i32", unary, Some(Attr::ReadNone), false);
+            let code = m.i32(code);
+            let old = m.select(b, c, x, y);
+            let result = m.call(b, unary, vec![code, old]);
+            m.call(then, writes, vec![result, y]);
+            m.optimise(DEAD | NEED);
+            assert_eq!(body(&m, b), if goes { 4 } else { 5 });
+            m.write();
+        }
+        // The dividend matters where the quotient does; the division is
+        // done everywhere, with this divisor.
+        let Diamond {
+            k: Kit {
+                mut m, b, writes, ..
+            },
+            x,
+            y,
+            c,
+            then,
+            ..
+        } = diamond();
+        let (two, three) = (m.i32(2), m.i32(3));
+        let above = m.select(b, c, x, y);
+        let below = m.select(b, c, two, three);
+        let quotient = m.bin(b, Bin::UDiv, above, below);
+        m.call(then, writes, vec![quotient, y]);
+        m.optimise(DEAD | NEED);
+        let V::Inst(q) = quotient else { unreachable!() };
+        assert!(matches!(m.insts[q as usize].op, Op::Bin(Bin::UDiv, a, d) if (a, d) == (x, below)));
+        m.write();
+    }
+
+    #[test]
+    fn what_other_lanes_count_for_keeps_its_old_value_behind_a_branch() {
+        // sin; ddx (coarse); a ballot. Read behind the branch on the very condition the write was guarded by.
+        for (name, code, goes) in [("dx.op.unary.i32", 13, true), ("dx.op.unary.i32", 83, false), ("dx.op.waveActiveOp.i32", 119, false)] {
+            let Diamond { k: Kit { mut m, b, reads, writes, .. }, x, y, c, then, other, join } = diamond();
+            let i32t = m.int(32);
+            let three = m.i32(3);
+            let old = m.call(b, reads, vec![three, three]);
+            let new = m.call(then, reads, vec![x, y]);
+            let p = m.phi(join, i32t);
+            m.set_phi(p, vec![(new, then), (old, other)]);
+            let (inner, out) = (m.new_block(), m.new_block());
+            m.terminate(join, Term::CondBr(c, inner, out));
+            let ty = m.func_ty(i32t, vec![i32t, i32t]);
+            let wave = name.contains("wave");
+            let f = m.function(name, ty, if wave { None } else { Some(Attr::ReadNone) }, wave);
+            let code = m.i32(code);
+            let result = m.call(inner, f, vec![code, p]);
+            m.call(inner, writes, vec![result, y]);
+            m.terminate(inner, Term::Br(out));
+            m.terminate(out, Term::Ret);
+            m.optimise(DEAD | NEED);
+            let nothing = m.undef(i32t);
+            let V::Inst(p) = p else { unreachable!() };
+            let Op::Phi(incoming) = &m.insts[p as usize].op else { panic!("a join") };
+            assert_eq!(incoming[1], (if goes { nothing } else { old }, other), "{name}");
+            m.write();
+        }
+    }
+
+    #[test]
+    fn a_condition_is_made_again_without_what_is_known() {
+        let Diamond {
+            k:
+                Kit {
+                    mut m,
+                    b,
+                    reads,
+                    writes,
+                    ..
+                },
+            x,
+            y,
+            c,
+            then,
+            join,
+            ..
+        } = diamond();
+        let three = m.i32(3);
+        let d = m.call(b, reads, vec![three, three]);
+        let d = m.cmp(b, pred::NE, d, three);
+        // Behind the branch the guard asks for the branch's condition too.
+        let guard = m.bin(then, Bin::And, d, c);
+        let kept = m.select(then, guard, x, y);
+        m.call(then, writes, vec![kept, y]);
+        // Twice what the join knows nothing of: made once.
+        let one = m.bin(join, Bin::And, c, d);
+        let two = m.bin(join, Bin::And, d, c);
+        let (one, two) = (m.select(join, one, x, y), m.select(join, two, y, x));
+        m.call(join, writes, vec![one, two]);
+        m.optimise(DEAD | NEED);
+        let V::Inst(kept) = kept else { unreachable!() };
+        assert!(matches!(m.insts[kept as usize].op, Op::Select(g, a, z) if (g, a, z) == (d, x, y)));
+        assert_eq!(body(&m, then), 2, "the select and the store");
+        assert_eq!(body(&m, join), 3, "two selects and the store");
+        assert_eq!(body(&m, b), 6, "three reads, two tests, one `and`");
+        m.write();
+    }
+
     // ---- the passes against an interpreter, on random programs ----
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
@@ -2121,6 +2354,9 @@ mod tests {
                 REUSE,
                 FACTS,
                 LOADS,
+                NEED,
+                NEED | DEAD,
+                FOLD | FACTS | NEED,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
                 ALL,

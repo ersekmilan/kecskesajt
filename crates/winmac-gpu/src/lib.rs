@@ -247,6 +247,8 @@ mod shader_replace;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod postfx;
 pub mod photo;
+// mac: native HDR10 output (`WINMAC_HDR=1`); its policy is plain std, so its tests run everywhere.
+pub mod hdr;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]

@@ -1,18 +1,20 @@
-//! mac: `WINMAC_NO_DEPTH_WRITE=<pixel shader hash>,...` (off by default).
+//! mac: `WINMAC_NO_DEPTH_WRITE=<pixel shader hash>,...` (off by default;
+//! opt-in via environment variable only).
 //!
 //! A graphics pipeline whose pixel shader is listed gets `DepthWriteMask`
 //! ZERO; its depth test, depth function, stencil and everything else stay
-//! as the title gave them. Made for the letterbox strip
-//!: the title's
-//! bar fill (its pixel shader is the default the title profile's `[shaders]`
-//! gives, `crate::title_defaults`) writes depth 1.0
-//! (nearest, reversed Z) into the letterbox rows before the depth of field,
-//! whose tile pass turns that into the largest blur and spreads it one tile
-//! into the picture. A test of that cause, not a fix: the same pixel shader
-//! draws other things (the final bars, without a depth target).
+//! as the title gave them. Made as a diagnostic for the letterbox strip:
+//! the title's bar fill writes depth 1.0 (nearest, reversed Z) into the
+//! letterbox rows, which in early captures made the depth of field spread a
+//! blur strip across the bar edge. Leaving depth writes disabled on the bar
+//! fill by default broke volumetric raymarch occlusion instead: cleared far
+//! depth (`0.0`, reversed Z) under the top letterbox bar let atmospheric
+//! scatter march into outdoor sky/clouds and bleed white glare into interior
+//! cutscenes.
 //!
-//! Read once ([`hashes`]); unset or empty, [`apply`] returns at its first
-//! line, once per pipeline the title creates and nothing per draw.
+//! Read once from the environment ([`hashes`]); unset, empty, or `0`/`off`/
+//! `false`/`none`, [`apply`] returns at its first line, once per pipeline
+//! the title creates and nothing per draw.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,9 +34,19 @@ use super::host::GraphicsState;
 const NAME: &str = "WINMAC_NO_DEPTH_WRITE";
 
 /// The 16-digit shader hashes of `value` (comma-separated, as the pipeline
-/// lines print them), lower case; anything else is warned about and left out.
+/// lines print them), lower case; `0`/`off`/`false`/`none` disables without
+/// warning, and any other unrecognized entry is warned about and left out.
 fn parse(value: &str) -> Vec<String> {
-    value
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Vec::new();
+    }
+    trimmed
         .split(',')
         .map(str::trim)
         .filter(|hash| !hash.is_empty())
@@ -49,13 +61,15 @@ fn parse(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// The listed pixel shader hashes, read once.
+/// The listed pixel shader hashes, read once from the environment only so
+/// older external title profiles carrying `[shaders].no_depth_write` do not
+/// silently re-enable it.
 fn hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = crate::title_defaults::switch(NAME).unwrap_or_default();
+        let value = std::env::var(NAME).unwrap_or_default();
         let hashes = parse(&value);
-        if !value.trim().is_empty() {
+        if !hashes.is_empty() {
             tracing::info!(
                 "{NAME}: pipelines with any of {} pixel shader hashes ({}) get no depth write; \
                  depth test and stencil unchanged",
@@ -180,6 +194,13 @@ mod tests {
         assert_eq!(got, ["0123456789abcdef", "fedcba9876543210"]);
         assert!(parse("").is_empty());
         assert!(parse(" , ").is_empty());
+    }
+
+    #[test]
+    fn disable_sentinels_parse_empty() {
+        for off in ["", " ", "0", "off", "OFF", "false", "False", "none", "NONE"] {
+            assert!(parse(off).is_empty(), "expected empty for {off:?}");
+        }
     }
 
     fn bar_fill() -> D3D12_DEPTH_STENCIL_DESC {

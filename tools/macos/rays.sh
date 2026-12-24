@@ -19,6 +19,9 @@ if [ "${RAYS:-}" = hybrid ]; then
 else
   d WINMAC_METAL_RT only
 fi
+# WINMAC_RAY_EMPTY_PROGRAMS stays unset. On 22 Dec 2026 it held the world radiance cache's second tier
+# (b58eb3ca6ee46427) for about 0.9 fps, but rays that miss see the sky: indoors by day people glowed white and rooms
+# went dark (parking garage, 15:00, Apple family 10, M5 Pro).
 d WINMAC_METAL_RT_FREE 1
 d WINMAC_METAL_RT_REFIT 1
 d WINMAC_METAL_RT_COPY 1

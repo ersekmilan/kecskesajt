@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 38;
+pub(crate) const ABI: u64 = 41;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +58,7 @@ pub(crate) enum Call {
     VmRemap = 27,
     VmDetach = 28,
     HostMemory = 29,
+    HdrDisplay = 30,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -342,6 +343,22 @@ pub(crate) struct PresentArgs {
     /// counter's shader rows).
     pub(crate) pipes_left: u64,
     pub(crate) pipes_done: u64,
+    /// 1 when `texture` is the title's HDR10 plane (BT.2020 PQ): shown as it is
+    /// on the HDR10 layer; 0 for an SDR picture (`WINMAC_HDR`, `crate::hdr`).
+    pub(crate) pq: u64,
+}
+
+/// `hdr_display`'s (entry 30): what HDR10 output can show, in nits; `on` 0 for
+/// SDR (`WINMAC_HDR` unset, or no screen with headroom). Decided once in the library.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct DisplayArgs {
+    pub(crate) on: u64,
+    pub(crate) max_nits: f64,
+    pub(crate) paper_white: f64,
+    /// The screens' headroom over SDR white now and at most (`NSScreen`).
+    pub(crate) headroom_now: f64,
+    pub(crate) headroom_most: f64,
 }
 
 /// `resident`'s: the buffer wrapped without residency that is to be resident.

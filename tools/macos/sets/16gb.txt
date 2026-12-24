@@ -30,7 +30,8 @@ WINMAC_EVICT_HEAP_UAV=1
 # need 1.5 GiB). WINMAC_METAL_GOVERNOR=0 turns it off.
 WINMAC_METAL_GOVERNOR=1
 # Smaller shared buffer heaps (64 MiB instead of 256 MiB): each holds two 32 MiB pager steps or eight 8 MiB
-# staging chunks cleanly, so reaped steps and trimmed staging pools empty heaps back to macOS 4x sooner.
+# staging chunks cleanly, so reaped steps and trimmed staging pools empty heaps back to macOS 4x sooner. The launcher
+# has 32 on other Macs; on a 16 GB M5 Air that was slower (15.6 against 18.2 fps, two rounds).
 WINMAC_METAL_BUF_HEAP_MB=64
 # Both backends.
 WINMAC_SPILL_SHADERS=1

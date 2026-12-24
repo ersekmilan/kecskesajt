@@ -89,8 +89,8 @@ MetalFX temporal upscales.
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set
 (`WINMAC_UPSCALER_MODE`; Balanced by default). The graphs are for 1920 × 1080
-output; the Lite model also gets its 2160 tier, for outputs above that (the
-Series X profile at 2560 × 1440 with `WINMAC_UPSCALER=metalfx`: seen running on
+output; the Lite model also gets its 2160 tier, for outputs above that (2304 × 1440
+on either console profile; the Series X profile at 2560 × 1440 with `WINMAC_UPSCALER=metalfx`: seen running on
 an M5 Pro, Apple family 10, at 1484 × 834 to 2560 × 1440; the full models fall
 back to MetalFX temporal there). A run that uses it logs `winmac_metal: first FSR 4 frame encoded
 <render size> -> 1920x1080`; a frame the adapter refuses logs

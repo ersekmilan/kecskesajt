@@ -2271,6 +2271,27 @@ fn atomics64_prologue() -> Vec<u32> {
     words
 }
 
+/// `Options::atomic_native`: a 64-bit `umax` or `umin` whose old value nothing asks for is the host's atomic and
+/// needs no lock words; one that gives it back, a swap and a compare-and-swap stay under locks, which bind them.
+#[test]
+fn image_atomics_of_64_bits_leave_the_locks_only_as_maxima_and_minima() {
+    let locks = |op: u32, dmask: u32, glc: bool, atomic_native: bool| {
+        let mut words = atomics64_prologue();
+        words.extend(image_atomic(op, 8, 3, 8, dmask, glc));
+        words.push(S_ENDPGM);
+        let mac = lower::Mac { atomic_native, ..Default::default() };
+        lower_cs32_mac(&words, &[(4, ResourceType::Uav, 0, 8)], false, (true, true, false), mac).view_marks
+    };
+    let [umin, umax, swap, cmpswap] = [0x15u32, 0x17, 0x0F, 0x10];
+    for op in [umin, umax] {
+        assert!(!locks(op, 3, false, true), "{op:#x}: the host's own");
+        assert!(locks(op, 3, true, true), "{op:#x} with its old value: a lock");
+        assert!(locks(op, 3, false, false), "{op:#x} with the option off: a lock");
+    }
+    assert!(locks(swap, 3, false, true));
+    assert!(locks(cmpswap, 0xF, false, true));
+}
+
 /// 64-bit `umax` of random keys under the locks, in turns and in rounds:
 /// each of 32 lanes takes the maximum of its key into one of the 8
 /// texels of row 0, so lanes meet on texels and their locks, with high

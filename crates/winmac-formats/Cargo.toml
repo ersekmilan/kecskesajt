@@ -10,5 +10,25 @@ publish.workspace = true
 [dependencies]
 fast-bcpack.workspace = true
 
+[[bench]]
+name = "tex_refresh"
+harness = false
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "table_runs"
+harness = false
+
+[[bench]]
+name = "title_copies"
+harness = false
+
+[[bench]]
+name = "atomic_locks"
+harness = false
+
+[[bench]]
+name = "title_runs"
+harness = false

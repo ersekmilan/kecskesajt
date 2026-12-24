@@ -1,0 +1,43 @@
+winemac: put the fullscreen black bars in the content view's coordinates.
+
+When a window covers its monitor and its window rect differs from its
+visible rect, WindowPosChanged hands setMask: the window rect as the hole
+the black bars leave open. setMask: draws in the content view's
+coordinates, whose origin is the visible rect's, but the window rect is in
+the virtual screen's. On a monitor that does not sit at the virtual screen's
+origin (an external display to the left of the built-in one, say) the hole
+lands where the virtual screen's coordinates fall in the view: with the
+monitor at x = -2560 only a strip 4 points wide at the left edge stays
+open, and the rest of the picture is black.
+
+The hole is now the window rect offset by the visible rect's origin. A
+window whose frame merely hangs outside its monitor (a captioned window
+made to cover the screen) gets no bars; a window in an emulated display
+mode smaller than its monitor gets the bars around it, where it is.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1727,7 +1727,18 @@
+ 
+     if (fullscreen || fullscreen != data->fullscreen)
+     {
+-        CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
++        CGRect rect = CGRectZero;
++        if (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible))
++        {
++            /* The bars are drawn in the content view's coordinates, whose
++             * origin is the visible rect's; the window rect is in the
++             * virtual screen's. On a monitor away from the virtual
++             * screen's origin the hole would land where those coordinates
++             * fall in the view, and the bars cover the picture. */
++            RECT r = data->rects.window;
++            OffsetRect(&r, -data->rects.visible.left, -data->rects.visible.top);
++            rect = cgrect_from_rect(r);
++        }
+         macdrv_set_window_mask(data->cocoa_window, rect);
+         data->fullscreen = fullscreen;
+     }

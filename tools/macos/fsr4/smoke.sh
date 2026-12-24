@@ -153,6 +153,43 @@ int main() {
             CHECK(left > 0x2c00 && left < 0x3400 && right > 0x3800 && right < 0x4000);
         }
         winmac_fsr4_invalidate();
+        // Innocent-victim cancellations during another queue's recovery reset history
+        // rather than permanently disabling FSR 4.
+        NSError *iogpuVictim = [NSError errorWithDomain:@"IOGPUCommandQueueErrorDomain" code:5 userInfo:nil];
+        NSError *wrappedVictim = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                                     code:MTLCommandBufferErrorInternal
+                                                 userInfo:@{NSUnderlyingErrorKey: iogpuVictim}];
+        CHECK(!winmac_fsr4_note_cb_error(wrappedVictim));
+        NSError *multiVictim = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                                   code:MTLCommandBufferErrorInternal
+                                               userInfo:@{NSMultipleUnderlyingErrorsKey: @[iogpuVictim]}];
+        CHECK(!winmac_fsr4_note_cb_error(multiVictim));
+        NSError *descVictim = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                                  code:MTLCommandBufferErrorInternal
+                                              userInfo:@{NSLocalizedDescriptionKey:
+                                                  @"Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)"}];
+        CHECK(!winmac_fsr4_note_cb_error(descVictim));
+        f.reset = 0;
+        auto cbAfter = [q commandBuffer];
+        auto beforeAfter = [cbAfter blitCommandEncoder];
+        [beforeAfter updateFence:fence];
+        [beforeAfter endEncoding];
+        CHECK(winmac_fsr4_encode_frame(cbAfter, &f));
+        auto afterAfter = [cbAfter blitCommandEncoder];
+        [afterAfter waitForFence:fence];
+        [afterAfter endEncoding];
+        [cbAfter commit];
+        [cbAfter waitUntilCompleted];
+        if (cbAfter.error) fprintf(stderr, "%s\n", cbAfter.error.localizedDescription.UTF8String);
+        CHECK(cbAfter.status == MTLCommandBufferStatusCompleted);
+        // Genuine GPU errors still disable FSR 4 for the rest of the session.
+        NSError *realErr = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                               code:MTLCommandBufferErrorTimeout
+                                           userInfo:@{NSLocalizedDescriptionKey: @"Caused GPU Hang Error"}];
+        CHECK(winmac_fsr4_note_cb_error(realErr));
+        // A trailing innocent-victim completion after a real error stays disabled.
+        CHECK(winmac_fsr4_note_cb_error(wrappedVictim));
+        CHECK(!winmac_fsr4_encode_frame([q commandBuffer], &f));
         puts("PASS");
     }
 }

@@ -212,8 +212,8 @@ impl Lower<'_> {
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
         let least = self.binary(36, lo, third);
-        let ab = self.s.m.cmp(c, pred::UNO, a, b);
-        let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
+        let ab = self.unordered(a, b);
+        let nan3 = self.is_nan(third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
         self.s.m.select(c, nan, least, median)
     }
@@ -262,7 +262,7 @@ impl Lower<'_> {
         // The hardware returns NaN for NaN and for infinity, whose reduced
         // part is NaN. Metal's sin and cos give 0 there, so that NaN is
         // passed through here instead of relying on the host.
-        let nan = self.s.m.cmp(c, pred::UNO, part, part);
+        let nan = self.is_nan(part);
         let r = self.s.m.select(c, nan, part, r);
         if cosine {
             return r;

@@ -85,6 +85,8 @@ pub struct Candidates {
     pub ray: [Reg; 7],
     pub t_min: Option<Reg>,
     pub mask: Mask,
+    /// Dynamic `RayFlags` register (bits 9:0), if not fixed at compile time.
+    pub flags: Option<Reg>,
     /// What the stepping instruction writes, in the order of its writes
     /// (after them [`SCRATCH`]).
     pub fed: Vec<(Reg, Fed)>,
@@ -136,6 +138,29 @@ fn keeps_exec(inst: &Inst) -> Option<u8> {
     let Fields::Sop { dst, src, .. } = &inst.fields else { return None };
     (matches!(inst.name(), "s_mov_b32" | "s_mov_b64") && scalar(src.first()) == Some(EXEC))
         .then(|| scalar(dst.as_ref()))
+        .flatten()
+        .filter(|c| *c < 104)
+}
+
+/// `s_mov s<y>, exec` or `s_and_saveexec s<y>, ...`: y.
+fn saves_exec(inst: &Inst) -> Option<u8> {
+    if let Some(y) = keeps_exec(inst) {
+        return Some(y);
+    }
+    let Fields::Sop { dst, .. } = &inst.fields else { return None };
+    matches!(inst.name(), "s_and_saveexec_b32" | "s_and_saveexec_b64")
+        .then(|| scalar(dst.as_ref()))
+        .flatten()
+        .filter(|c| *c < 104)
+}
+
+/// `s_andn2 exec, s<y>, exec`: y.
+fn flips_exec(inst: &Inst) -> Option<u8> {
+    let Fields::Sop { dst, src, .. } = &inst.fields else { return None };
+    (matches!(inst.name(), "s_andn2_b32" | "s_andn2_b64")
+        && scalar(dst.as_ref()) == Some(EXEC)
+        && scalar(src.get(1)) == Some(EXEC))
+        .then(|| scalar(src.first()))
         .flatten()
         .filter(|c| *c < 104)
 }
@@ -251,6 +276,10 @@ struct Shape {
     kept: u8,
     walking: u8,
     state: (Reg, u32),
+    /// `true` when the latch tests an explicit state register
+    /// (`v_cmp*_ne_u32`); `false` when it tests the next-node pointer directly
+    /// (`v_cmp_gt_i32 _, 1, v_next`).
+    has_state: bool,
     /// The gate's block, the index of its compare there, and the register
     /// of the kind it compares.
     gate: usize,
@@ -316,32 +345,47 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
     let Some(walking) = walking else {
         return Err("a walk whose latch does not take the lanes that leave out of a register");
     };
-    // The lanes that go round: those whose state is `go`.
+    // The lanes that go round: those whose state is `go`, or (when a walk
+    // has no separate state register) whose next node pointer is still >= 1.
     let state = p.blocks[latch].insts.iter().find_map(|inst| {
         let Fields::Valu(v) = &inst.fields else { return None };
         if !matches!(inst.name(), "v_cmpx_ne_u32" | "v_cmp_ne_u32") {
             return None;
         }
         match (v.src.first()?, v.src.get(1)?) {
-            (k, Operand::Vector { reg, .. }) => Some((Reg::V(*reg), super::constant(k)?)),
+            (k, Operand::Vector { reg, .. }) => Some(((Reg::V(*reg), super::constant(k)?), true)),
             _ => None,
         }
     });
-    let Some(mut state) = state else {
+    let state = state.or_else(|| {
+        p.blocks[latch].insts.iter().find_map(|inst| {
+            let Fields::Valu(v) = &inst.fields else { return None };
+            if inst.name() != "v_cmp_gt_i32" {
+                return None;
+            }
+            match (v.src.first()?, v.src.get(1)?) {
+                (k, Operand::Vector { reg, .. }) if super::constant(k) == Some(1) => Some(((Reg::V(*reg), 1u32), false)),
+                _ => None,
+            }
+        })
+    });
+    let Some((mut state, has_state)) = state else {
         return Err("a walk whose latch does not test a state");
     };
     // (Where the latch first makes that of the state and its cap on the
     // passes, `tested = capped ? 0 : state`, the state is the register it
     // is made of.)
-    for inst in &p.blocks[latch].insts {
-        let Fields::Valu(v) = &inst.fields else { continue };
-        if inst.name() == "v_cndmask_b32"
-            && inst.write(state.0).is_some()
-            && v.src.first().and_then(super::constant) == Some(0)
-            && let Some(Operand::Vector { reg, .. }) = v.src.get(1)
-        {
-            state.0 = Reg::V(*reg);
-            break;
+    if has_state {
+        for inst in &p.blocks[latch].insts {
+            let Fields::Valu(v) = &inst.fields else { continue };
+            if inst.name() == "v_cndmask_b32"
+                && inst.write(state.0).is_some()
+                && v.src.first().and_then(super::constant) == Some(0)
+                && let Some(Operand::Vector { reg, .. }) = v.src.get(1)
+            {
+                state.0 = Reg::V(*reg);
+                break;
+            }
         }
     }
     // The triangle code's gate: the node's kind below 4, or of a walk of
@@ -418,7 +462,7 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
     }
     let dropped: BTreeSet<usize> = site.exits.iter().copied().filter(|&x| x != place).collect();
     let _ = out;
-    Ok(Shape { test, back, latch, kept, walking, state, gate, at, kind, join, first, region, place, dropped })
+    Ok(Shape { test, back, latch, kept, walking, state, has_state, gate, at, kind, join, first, region, place, dropped })
 }
 
 /// `p` with the walk `site` made a loop of the host query's candidates (the
@@ -438,7 +482,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     let (Some((pre_at, _)), None) = (outside.next(), outside.next()) else {
         return Err("a walk entered from more than one block");
     };
-    let Shape { test, back, latch, kept, walking, state, gate, at, kind, join, first, region, place, dropped } = shape(p, site)?;
+    let Shape { test, back, latch, kept, walking, state, has_state, gate, at, kind, join, first, region, place, dropped } = shape(p, site)?;
     // What is lost: the loop's blocks but the triangle code, less the
     // instructions kept of them.
     let gone: BTreeSet<usize> = body.difference(&region).copied().collect();
@@ -447,6 +491,31 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     pieces.extend((0..p.blocks[latch].insts.len()).map(|i| (latch, i)));
     pieces.extend((0..p.blocks[back].insts.len()).map(|i| (back, i)));
     let lost = |b: usize, i: usize| gone.contains(&b) && !pieces.contains(&(b, i));
+    // Complement `if/else` diamonds save `EXEC` in `b_if`, branch past the
+    // `if` arm to `b_flip` when empty, invert `EXEC` via `s_andn2 exec, saved,
+    // exec`, and branch past the `else` arm to `b_join` when empty. Both
+    // branches cannot be taken on the same wave (`saved` was non-empty on
+    // entry), so the `b_if -> b_flip -> b_join` phi edge is unreachable.
+    let mut dead_bypass: HashMap<(usize, usize), usize> = HashMap::new();
+    for &b_join in &region {
+        let Some(saved) = p.blocks[b_join].insts.first().and_then(puts_exec_back) else { continue };
+        for &b_flip in &p.blocks[b_join].preds {
+            if !region.contains(&b_flip)
+                || !matches!(p.blocks[b_flip].exit, Exit::Branch { taken, .. } if taken == b_join)
+                || !p.blocks[b_flip].insts.iter().any(|i| flips_exec(i) == Some(saved))
+            {
+                continue;
+            }
+            for &b_if in &p.blocks[b_flip].preds {
+                if region.contains(&b_if)
+                    && matches!(p.blocks[b_if].exit, Exit::Branch { taken, .. } if taken == b_flip)
+                    && p.blocks[b_if].insts.iter().any(|i| saves_exec(i) == Some(saved))
+                {
+                    dead_bypass.insert((b_join, b_flip), b_if);
+                }
+            }
+        }
+    }
     // The lost instructions a value is made by, through the joins.
     let makers = |v: Value| -> Vec<(usize, usize)> {
         let mut found = Vec::new();
@@ -457,7 +526,24 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 continue;
             }
             match flow.made.get(&x) {
-                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
+                Some(&Made::Phi(b, k)) => {
+                    let block = &p.blocks[b];
+                    for (&pred, &arg) in block.preds.iter().zip(&block.phis[k].args) {
+                        if let Some(&b_if) = dead_bypass.get(&(b, pred))
+                            && let Some(&Made::Phi(fb, fk)) = flow.made.get(&arg)
+                            && fb == pred
+                        {
+                            let fblock = &p.blocks[pred];
+                            for (&fp, &farg) in fblock.preds.iter().zip(&fblock.phis[fk].args) {
+                                if fp != b_if {
+                                    work.push(farg);
+                                }
+                            }
+                        } else {
+                            work.push(arg);
+                        }
+                    }
+                }
                 Some(&Made::Inst(b, i)) if lost(b, i) => found.push((b, i)),
                 _ => {}
             }
@@ -808,7 +894,8 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         work.extend(p.blocks[b].exit.successors().into_iter().filter(|x| body.contains(x) && !region.contains(x)));
     }
     let writes_state = |b: usize, i: usize| p.blocks[b].insts[i].write(state.0).is_some();
-    let state_kept = region.iter().any(|&b| (0..p.blocks[b].insts.len()).any(|i| writes_state(b, i) && !idle.contains(&(b, i))))
+    let state_kept = has_state
+        && region.iter().any(|&b| (0..p.blocks[b].insts.len()).any(|i| writes_state(b, i) && !idle.contains(&(b, i))))
         && !after.iter().any(|&b| (0..p.blocks[b].insts.len()).any(|i| lost(b, i) && writes_state(b, i)));
     let mut more: BTreeSet<Reg> = BTreeSet::new();
     for (i, inst) in p.blocks[latch].insts.iter().enumerate() {
@@ -835,7 +922,9 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             }
         }
     }
-    let Traced { view, view_also, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, true, Some(first))?;
+    let Traced { view, view_also, root, mask, cull, t_min, opaque, flags } =
+        traced(p, &flow, site, pre_at, true, Some(first))?;
+    let flags = flags.map(|(reg, _)| reg);
     // The ray is in the node test's registers when the walk begins.
     let at_entry = |reg: Reg, want: Value, read: Value| {
         if read == want {
@@ -939,6 +1028,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     if let Mask::Register(reg) = mask {
         trace_reads.push(reg);
     }
+    trace_reads.extend(flags);
     let trace = carrier(
         trace_at,
         trace_reads,
@@ -949,7 +1039,11 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         vec![ray[0], SCRATCH],
         fed.iter().map(|f| f.0).chain([SCRATCH]).collect(),
     );
-    let commit = carrier(commit_at, vec![ray[0], SCRATCH, state.0], [state.0].into_iter().chain(more.iter().copied()).collect());
+    let mut commit_reads = vec![ray[0], SCRATCH];
+    if state_kept {
+        commit_reads.push(state.0);
+    }
+    let commit = carrier(commit_at, commit_reads, [state.0].into_iter().chain(more.iter().copied()).collect());
     // The moves of EXEC the new loop needs and the walk's lost code made:
     // a move of the program's with its registers named again.
     let dwords = lanes;
@@ -1109,6 +1203,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             ray,
             t_min,
             mask,
+            flags,
             fed,
             fixed,
             copied,
@@ -1118,6 +1213,85 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             more,
             fields: candidate,
         }),
+        flags: None,
     };
     Ok((program, query))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10;
+
+    fn decode_one(words: &[u32], offset: usize) -> Inst {
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let mut machine = gfx10::decode(&bytes).unwrap().into_iter().next().unwrap();
+        machine.offset = offset;
+        let fields = machine.fields(false);
+        Inst { machine, fields, reads: Vec::new(), writes: Vec::new() }
+    }
+
+    #[test]
+    fn shape_accepts_direct_next_node_latch_without_state_register() {
+        // Block 0: entry preheader -> block 1 (head/gate)
+        // Block 1: head/gate (keeps EXEC in s0, v_cmpx_ne_u32 exec, 7, v6, branches to join=3 or body=2)
+        // Block 2: triangle body -> join=3
+        // Block 3: join (restores EXEC from s0) -> latch=4
+        // Block 4: latch (restores s0, cap compare, v_cmp_gt_i32 s0, 1, v5, or, saveexec, andn2 s20, cbranch_scc1 back=5 / out=6)
+        // Block 5: back (SOP only) -> head=1
+        // Block 6: exit
+        let keep_exec = decode_one(&[0xBE80_037E], 0x10);
+        let gate_cmp = decode_one(&[0x7DAA_0C87], 0x14);
+        let gate_br = decode_one(&[0xBF88_0000], 0x18);
+        let restore_exec = decode_one(&[0xBEFE_0300], 0x20);
+        let cap_cmp = decode_one(&[0x7D86_060A], 0x30);
+        let node_cmp = decode_one(&[0xD484_0000, 0x0002_0A81], 0x34);
+        let or_leave = decode_one(&[0x8800_6A00], 0x3C);
+        let save_leave = decode_one(&[0xBE80_3C00], 0x40);
+        let andn2 = decode_one(&[0x8A14_7E14], 0x44);
+        let latch_br = decode_one(&[0xBF85_0000], 0x48);
+        let back_nop = decode_one(&[0xBE80_0300], 0x50);
+        let blocks = vec![
+            Block { offset: 0x00, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
+            Block { offset: 0x10, preds: vec![0, 5], phis: vec![], insts: vec![keep_exec, gate_cmp, gate_br], exit: Exit::Branch { taken: 3, not_taken: 2 } },
+            Block { offset: 0x1C, preds: vec![1], phis: vec![], insts: vec![], exit: Exit::Jump(3) },
+            Block { offset: 0x20, preds: vec![1, 2], phis: vec![], insts: vec![restore_exec.clone()], exit: Exit::Jump(4) },
+            Block {
+                offset: 0x24,
+                preds: vec![3],
+                phis: vec![],
+                insts: vec![restore_exec, cap_cmp, node_cmp, or_leave, save_leave, andn2, latch_br],
+                exit: Exit::Branch { taken: 5, not_taken: 6 },
+            },
+            Block { offset: 0x50, preds: vec![4], phis: vec![], insts: vec![back_nop], exit: Exit::Jump(1) },
+            Block { offset: 0x60, preds: vec![4], phis: vec![], insts: vec![], exit: Exit::End },
+        ];
+        let p = Program { wave64: false, blocks, inputs: vec![], thread_counts: false };
+        let site = Site {
+            entry: 1,
+            blocks: vec![1, 2, 3, 4, 5],
+            exits: vec![6],
+            tests: vec![super::super::Test { block: 1, inst: 0, offset: 0x10, wide: false }],
+            ray: None,
+            results: vec![],
+            leaves: vec![],
+            fields: vec![],
+        };
+        let s = shape(&p, &site).expect("direct next-node latch should be accepted");
+        assert_eq!(s.state, (Reg::V(5), 1));
+        assert!(!s.has_state);
+    }
+
+    #[test]
+    fn saves_and_flips_exec_helpers_match_complement_diamond() {
+        let mov_save = decode_one(&[0xBE94_037E], 0x00); // s_mov_b32 s20, exec_lo
+        let and_save = decode_one(&[0xBE94_3C03], 0x04); // s_and_saveexec_b32 s20, s3
+        let flip = decode_one(&[0x8A7E_7E14], 0x08); // s_andn2_b32 exec_lo, s20, exec_lo
+        let other = decode_one(&[0x8A14_7E14], 0x0C); // s_andn2_b32 s20, s20, exec_lo
+        assert_eq!(saves_exec(&mov_save), Some(20));
+        assert_eq!(saves_exec(&and_save), Some(20));
+        assert_eq!(flips_exec(&flip), Some(20));
+        assert_eq!(flips_exec(&other), None);
+    }
 }

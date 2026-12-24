@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "winmac-community",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  // The read-only browse page; /v1/* is the API.
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/v1/*"] },
+  "routes": [{ "pattern": "winmac.sahib.win", "custom_domain": true }],
+  "d1_databases": [{ "binding": "DB", "database_name": "winmac-community", "database_id": "cc8ab901-058f-4b20-ae08-9bebf58781e1" }],
+  // Writes (upload, prefer, report): at most 20 a minute from one network.
+  "ratelimits": [{ "name": "WRITE_LIMITER", "namespace_id": "2001", "simple": { "limit": 20, "period": 60 } }],
+  // Secrets, set with `npx wrangler secret put <NAME>`: ADMIN_KEY, IP_SALT, BLOCKED_TERMS (comma-separated).
+  "observability": { "enabled": true }
+}

@@ -51,6 +51,7 @@ pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
+pub(crate) use together::group_values;
 #[cfg(test)]
 pub(crate) use f64_sum::count_f64_high;
 #[cfg(test)]
@@ -3359,8 +3360,8 @@ impl<'a> Lower<'a> {
         let t = self.max_min_flushed(false, hi, third);
         let median = self.max_min_flushed(true, lo, t);
         let least = self.max_min_flushed(false, lo, third);
-        let ab = self.s.m.cmp(c, pred::UNO, a, b);
-        let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
+        let ab = self.unordered(a, b);
+        let nan3 = self.is_nan(third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
         let r = self.s.m.select(c, nan, least, median);
         self.note_flushed(r);
@@ -7469,7 +7470,7 @@ impl<'a> Lower<'a> {
                     let neg = self.s.m.cmp(c, pred::SLT, xi, zero);
                     let (lo, hi) = (self.s.m.i32(0x8000_0000), self.s.m.i32(0x7FFF_FFFF));
                     let sat = self.s.m.select(c, neg, lo, hi);
-                    let nan = self.s.m.cmp(c, pred::UNO, x, x);
+                    let nan = self.is_nan(x);
                     r = self.s.m.select(c, nan, sat, r);
                 }
                 int(self, r)
@@ -8366,7 +8367,7 @@ impl<'a> Lower<'a> {
                 let t = self.binary(35, a, lo);
                 let t = self.binary(36, t, hi);
                 let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-                let nan = self.s.m.cmp(c, pred::UNO, a, a);
+                let nan = self.is_nan(a);
                 let z = self.s.m.i32(0);
                 self.s.m.select(c, nan, z, r)
             }
@@ -9216,7 +9217,7 @@ impl<'a> Lower<'a> {
                         "tru" => pred::TRUE,
                         _ => return Err(inst.name()),
                     };
-                    self.s.m.cmp(c, p, a, b)
+                    self.float_cmp(p, a, b)
                 }
             }
             "u64" | "i64" => {
@@ -9952,7 +9953,8 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 });
             }
-            if wide && self.x.atomic_locks {
+            let native = self.x.mac.atomic_native && !cache.glc && matches!(op, "umax" | "umin");
+            if wide && self.x.atomic_locks && !native {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
                 // The umax reduction, before anything locks and
@@ -11413,7 +11415,7 @@ impl<'a> Lower<'a> {
     /// console compiler's flag after a join (`if (c) { x = load; f = .. }
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
-    fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+    fn dead_on_edge(&self, b: usize, n: usize, reg: Reg, visits_per_block: usize) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
@@ -11455,7 +11457,7 @@ impl<'a> Lower<'a> {
             }
             at.insert(key, env.clone());
             visits += 1;
-            if visits > 4 * p.blocks.len() + 64 {
+            if visits > visits_per_block * p.blocks.len() + 64 {
                 return false;
             }
             for (i, inst) in block.insts.iter().enumerate() {
@@ -11938,7 +11940,7 @@ impl<'a> Lower<'a> {
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.
                     _ if read
-                        && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) =>
+                        && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg, 4)) =>
                     {
                         if bit {
                             self.s.m.bool(false)
@@ -12005,6 +12007,13 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        // A reused scalar register may be data on one path and a
+                        // mask on another. Where no lane can observe that path's
+                        // word before it is overwritten, the mask bit is arbitrary.
+                        // A wave64 mask has two words; proving just one dead is
+                        // not enough, so keep that case conservative. Ray walks
+                        // can need more visits than data phis, still bounded.
+                        None if !self.x.native.wave64 && self.dead_on_edge(b, n, phi.reg, 8) => self.s.m.bool(false),
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };

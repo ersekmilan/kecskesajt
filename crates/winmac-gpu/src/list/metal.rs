@@ -229,17 +229,18 @@ pub(crate) struct Segment {
     /// `WINMAC_METAL_RT`: the Metal structures and layer buffers its build and view commands
     /// name, kept alive until it finishes on the GPU.
     structures: Vec<crate::metal::rt::Kept>,
+    /// `(twin_ptr, rt::top_gen(), twin.structure_epoch())` last refreshed for heap-indexed RTAS slots.
+    heap_structures_epoch: Option<(usize, u64, u64)>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
     /// `memory::move_epoch()` captured before the first command in this segment
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
-    /// `WINMAC_WIRE_OVERLAY`: the wire draws it recorded, drawn again after the next upscale in submission
-    /// order (`metal::queue`).
-    pub(crate) wire_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
-    /// `WINMAC_WIRE_OVERLAY`: it ends with an upscale; the wires kept so far are drawn over its output.
-    pub(crate) wire_replay: Option<crate::metal::wire_overlay::Target>,
+    /// `WINMAC_WIRE_OVERLAY`: it draws wire coverage, into these targets.
+    pub(crate) wire_cover: Option<crate::metal::wire_overlay::Cover>,
+    /// `WINMAC_WIRE_OVERLAY`: it ends with an upscale; the frame's wire coverage darkens its output.
+    pub(crate) wire_resolve: Option<crate::metal::wire_overlay::Target>,
 }
 
 impl Segment {
@@ -410,11 +411,18 @@ pub(crate) struct Recording {
     // Cleared for each user-data block. Retain only the allocation across recordings.
     arg_places: Vec<(u64, Option<crate::metal::memory::Place>)>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
+    /// `WINMAC_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
+    pass_wires: Vec<crate::metal::wire_overlay::Capture>,
+    /// `WINMAC_RAIN_LAYER`: the open pass's raindrops, and its size, depth and stencil, as they stand after it.
+    pass_rain: Vec<crate::metal::wire_overlay::Capture>,
+    pass_shape: crate::metal::rain_layer::Shape,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
     scissors: Vec<[u32; 4]>,
     topology: u32,
+    /// Whether a program drawn with in the open pass may write title memory.
+    pass_writes: bool,
     blend: [f32; 4],
     stencil: u32,
     index: Option<(u64, u32, u32)>,
@@ -467,11 +475,15 @@ impl Default for Recording {
             arg_buf: Vec::new(),
             arg_places: Vec::new(),
             stage_args: Vec::new(),
+            pass_wires: Vec::new(),
+            pass_rain: Vec::new(),
+            pass_shape: Default::default(),
             colors: Vec::new(),
             depth: None,
             viewports: Vec::new(),
             scissors: Vec::new(),
             topology: 0,
+            pass_writes: false,
             blend: [1.0; 4],
             stencil: 0,
             index: None,
@@ -691,8 +703,23 @@ impl Recording {
 
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
-            self.current.stream.end_pass();
+            if std::mem::take(&mut self.pass_writes) {
+                self.current.stream.end_pass_written();
+            } else {
+                self.current.stream.end_pass();
+            }
             self.reset_pass_state();
+            if !self.pass_rain.is_empty() {
+                let drops = std::mem::take(&mut self.pass_rain);
+                crate::metal::rain_layer::draw(&mut self.current.stream, &drops, self.pass_shape);
+            }
+            // `WINMAC_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
+            if !self.pass_wires.is_empty() {
+                let wires = std::mem::take(&mut self.pass_wires);
+                if let Some(cover) = crate::metal::wire_overlay::cover(&mut self.current.stream, &wires) {
+                    self.current.wire_cover = Some(self.current.wire_cover.map_or(cover, |first| first.joined(cover)));
+                }
+            }
         }
     }
 
@@ -910,6 +937,29 @@ impl Recording {
         }
     }
 
+    /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
+    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
+    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        if !p.heap_ray_queries {
+            return;
+        }
+        if p.heap_only_rtas && crate::mac_switches::ray_queries() {
+            if let Some((shader, _)) = p.stages.first() {
+                crate::metal::rt::heap_query_bound(&shader.hash);
+            }
+        }
+        let Some(twin) = self.view_twin() else { return };
+        if !twin.has_structures() {
+            return;
+        }
+        let epoch = (std::ptr::from_ref(twin) as usize, crate::metal::rt::top_gen(), twin.structure_epoch());
+        if self.current.heap_structures_epoch == Some(epoch) {
+            return;
+        }
+        twin.refresh_structures(&mut self.current.structures);
+        self.current.heap_structures_epoch = Some(epoch);
+    }
+
     /// The view and sampler heaps' Metal twins; with no view heap bound,
     /// ours (for title memory).
     #[inline]
@@ -966,9 +1016,17 @@ impl Recording {
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
         let t = &translated.host;
-        // `WINMAC_METAL_RT=only`: a program that walks the console's structures, with no replacement taken (a
-        // replacement that traces declares its structure slots), has nothing to walk: dropped and counted.
-        if compute && crate::mac_switches::metal_rt_only() && walks_cached(&shader.hash) && !t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some()) {
+        // `WINMAC_METAL_RT=only`: a program that walks the console's structures, with no replacement or
+        // translated host ray query (table-bound structure slot or bindless heap query), has nothing to
+        // walk: dropped and counted.
+        let has_table_structure = t.root_srvs.iter().any(|s| crate::shader_replace::structure_view(t, *s).is_some());
+        if drop_unreplaced_walk(
+            compute,
+            crate::mac_switches::metal_rt_only(),
+            walks_cached(&shader.hash),
+            has_table_structure,
+            p.heap_ray_queries,
+        ) {
             crate::metal::rt::walk_dropped(&shader.hash);
             return false;
         }
@@ -1092,7 +1150,8 @@ impl Recording {
                                     .and_then(crate::descriptor::host::structure_location),
                                 _ => None,
                             };
-                            let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k) else { return false };
+                            let empty = positions.is_none() && crate::metal::rt::empty_program(&shader.hash);
+                            let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k, empty) else { return false };
                             // `WINMAC_RAY_QUERIES=1`: said once a program, at its first dispatch that traces.
                             if positions.is_none() && crate::mac_switches::ray_queries() {
                                 crate::metal::rt::query_bound(&shader.hash, slot, dword, title.is_some());
@@ -1581,6 +1640,13 @@ impl Recording {
             layers,
         );
         self.pass = Some(key);
+        self.pass_wires.clear();
+        self.pass_rain.clear();
+        self.pass_shape = crate::metal::rain_layer::Shape {
+            size: [size.0, size.1],
+            depth: depth.as_ref().map(|&(d, ..)| Attachment { load: 0, ..d }),
+            stencil: depth.as_ref().and_then(|&(_, _, s)| s).map(|(s, _)| Attachment { load: 0, ..s }),
+        };
         self.reset_pass_state();
         true
     }
@@ -1591,26 +1657,29 @@ impl Recording {
     }
 
     /// `WINMAC_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
-    /// `emit` records) on this segment, to be drawn again after the upscale. The draw itself stays in the
+    /// `emit` records), to be drawn again when the pass ends. The draw itself stays in the
     /// G-buffer. Call right after `bind_draw`.
     fn capture_wire(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
-        if !p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() {
+        self.keep_draw(p, emit, false);
+    }
+
+    /// [`Recording::capture_wire`], or with `layer` a draw of raindrops for `WINMAC_RAIN_LAYER`, which is not in the scene then.
+    fn keep_draw(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream), layer: bool) {
+        // `WINMAC_RAIN_LAYER`: drawn with the title's own pixel program, so with its arguments too.
+        if !layer && (!p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() || self.pass_wires.len() >= crate::metal::wire_overlay::MOST) {
             return;
         }
         let heaps = self.heap_handles();
         let mut s = crate::metal::Stream::default();
         for (stage, args, fixes) in &self.stage_args[..p.stages.len()] {
-            if *stage != RenderStage::Fragment {
+            if layer || *stage != RenderStage::Fragment {
                 s.args(*stage, heaps, args);
                 s.fix_bytes(fixes);
             }
         }
         emit(&mut s);
-        self.current.wire_captures.push(Arc::new(crate::metal::wire_overlay::Capture {
-            pipeline: p,
-            viewports: self.viewports.clone(),
-            stream: s,
-        }));
+        let kept = crate::metal::wire_overlay::Capture { pipeline: p, viewports: self.viewports.clone(), stream: s };
+        if layer { self.pass_rain.push(kept) } else { self.pass_wires.push(kept) }
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
@@ -1626,13 +1695,16 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
+        // `WINMAC_CONSERVATIVE_GRID`: a draw that is no triangle list goes without the geometry program, as
+        // [`Recording::geometry_draw`] says.
+        let plain = p.grid_plain.filter(|_| primitive(self.topology) != Some(3));
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if p.geometry.is_some() && plain.is_none() => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -1650,6 +1722,7 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        self.pass_writes |= p.writes;
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
@@ -1684,12 +1757,16 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = p.handle_for(&self.pass_formats);
+        let rpipe = plain.unwrap_or_else(|| p.handle_for(&self.pass_formats));
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
             self.pass_rpipe = Some((rpipe, p.depth));
         }
-        let r = p.raster;
+        let mut r = p.raster;
+        if p.grid_plain.is_some() && plain.is_none() {
+            // The grid's geometry program culls by the triangle's own facing.
+            r.cull = 0;
+        }
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
         if self.pass_raster != Some(rkey) {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
@@ -1886,6 +1963,60 @@ impl Recording {
                 crate::ambient_estimate::metal_hold(s, k, reflections);
             }
         }
+    }
+
+    /// `WINMAC_CONES_SMOOTH=1` (`swap`: 8 s in 16, to compare): the picture of `CS_ScreenSpaceBentCones` is smoothed
+    /// right after it is made (tools/metal/bridge/cones-smooth.h). `WINMAC_CONES_SMOOTH_ROUNDS` (1, to 2) and
+    /// `WINMAC_CONES_SMOOTH_TOLERANCE` (0.03 of the depth) are for tests.
+    fn smooth_cones(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        let Some((shader, _)) = p.stages.first() else { return };
+        // Each pixel, every second one, and that without normals.
+        if !matches!(shader.hash.as_str(), "fd6bee808eca9976" | "117143a278e9a631" | "6edbbef18c70bf09") {
+            return;
+        }
+        static MODE: std::sync::OnceLock<(u8, u32, f32)> = std::sync::OnceLock::new();
+        let &(mode, rounds, tolerance) = MODE.get_or_init(|| {
+            let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+            let mode = match std::env::var("WINMAC_CONES_SMOOTH").as_deref() {
+                Ok("1") => 1,
+                Ok("swap") => 2,
+                _ => 0,
+            };
+            let rounds = number("WINMAC_CONES_SMOOTH_ROUNDS").unwrap_or(1.0).clamp(1.0, 2.0) as u32;
+            let tolerance = number("WINMAC_CONES_SMOOTH_TOLERANCE").unwrap_or(0.03).clamp(0.001, 1.0);
+            tracing::info!(mode, rounds, tolerance, "contact darkening smoothed (WINMAC_CONES_SMOOTH)");
+            (mode, rounds, tolerance)
+        });
+        if mode == 0 {
+            return;
+        }
+        // The cones: a texture written at table 1, dword 56; the depth: read at table 0, dword 752.
+        let texture = |table: usize, dwords: u64, written: bool| {
+            let Some(&Root::Table(at)) = self.roots[1].get(table) else { return None };
+            let pin = crate::descriptor::view(at + dwords * 4)?;
+            let placed = crate::descriptor::host::placed_texture(&pin);
+            let resource = match placed.as_ref().unwrap_or(&pin) {
+                &View::Unordered(r, ..) if written => r,
+                &View::Shader(r, _) if !written => r,
+                _ => 0,
+            };
+            crate::metal::texture::texture(resource as This)
+        };
+        let (Some(cones), Some(depth)) = (texture(1, 56, true), texture(0, 752, false)) else {
+            static MISSING: std::sync::Once = std::sync::Once::new();
+            MISSING.call_once(|| tracing::warn!("WINMAC_CONES_SMOOTH: the pass's textures were not found, left as it is"));
+            return;
+        };
+        let two = crate::metal::texture::kind::TWO;
+        let (Some(c), Some(d)) =
+            (cones.view((cones.format, two, 0, 1, 0, 1, 0)), depth.view((depth.format, two, 0, 1, 0, 1, 0)))
+        else {
+            return;
+        };
+        self.current.stream.smooth_cones(c.handle, d.handle, [cones.width, cones.height], tolerance, rounds, mode == 2);
+        self.current.keep.push(cones);
+        self.current.keep.push(depth);
     }
 
     /// Clears or scales the 3D ray-traced alpha-light volume right after
@@ -2438,6 +2569,19 @@ fn view_bytes_of(hash: &str) -> Option<(u8, u64)> {
     (asked == hash && BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 128 == 127).then_some((*slot, *offset))
 }
 
+/// `WINMAC_METAL_RT=only`: drop a compute dispatch that walks the console's structures
+/// when it took neither a table-bound structure view nor a bindless heap ray query.
+#[inline]
+fn drop_unreplaced_walk(
+    compute: bool,
+    rt_only: bool,
+    walks: bool,
+    has_table_structure: bool,
+    heap_ray_queries: bool,
+) -> bool {
+    compute && rt_only && walks && !heap_ray_queries && !has_table_structure
+}
+
 /// [`crate::shader_replace::walks`], kept by hash.
 fn walks_cached(hash: &str) -> bool {
     static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
@@ -2586,13 +2730,26 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
-        // `WINMAC_WIRE_OVERLAY`: the wires kept so far are drawn over the output right after this upscale,
+        // `WINMAC_RAIN_LAYER`: the frame's raindrops over the output.
+        if target.usage & 3 == 3 {
+            let seen = depth.as_ref().filter(|d| desc.flags & 0x8 != 0 && d.usage & 1 != 0);
+            let upscale = crate::metal::rain_layer::Upscale {
+                input: desc.input_size,
+                output: desc.output_size,
+                jitter: desc.jitter,
+                depth_resource_id: seen.map_or(0, |d| d.resource_id),
+                near: desc.near_plane,
+            };
+            crate::metal::rain_layer::over(&mut r.current.stream, target.handle, &upscale);
+        }
+        // `WINMAC_WIRE_OVERLAY`: the frame's wire coverage goes over the output right after this upscale,
         // in submission order (`metal::queue`), so before any pass recorded after it in this list.
-        let wire_replay = crate::metal::wire_overlay::on()
+        let wire_resolve = crate::metal::wire_overlay::on()
             && depth.as_ref().is_some_and(|d| d.usage & 1 != 0 && d.resource_id != 0)
             && target.usage & 3 == 3;
-        if wire_replay && let Some(ref d) = depth {
-            r.current.wire_replay = Some(crate::metal::wire_overlay::Target {
+        if wire_resolve && let Some(ref d) = depth {
+            crate::metal::wire_overlay::upscaled(desc.jitter);
+            r.current.wire_resolve = Some(crate::metal::wire_overlay::Target {
                 dst: target.handle,
                 depth_resource_id: d.resource_id,
                 input: desc.input_size,
@@ -2610,7 +2767,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(rx) = reactive { r.current.keep.push(rx); }
         r.current.keep.push(target);
         r.note_texback(desc.output);
-        if wire_replay {
+        if wire_resolve {
             r.close_with(Vec::new());
         }
     });
@@ -2688,6 +2845,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
+        r.refresh_heap_structures(p);
         r.initialize_probe_rays(p);
         // A barrier held at the end of the stream that is about memory this dispatch cannot reach stays behind
         // it: the dispatch need not wait for the ones before it.
@@ -2714,6 +2872,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
+        r.smooth_cones(p);
         r.alpha_light(p);
     });
 }
@@ -3770,6 +3929,7 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            self.refresh_heap_structures(p);
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }
@@ -3784,6 +3944,7 @@ impl Recording {
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);
+            self.smooth_cones(p);
             self.alpha_light(p);
             return true;
         }
@@ -3920,9 +4081,23 @@ impl Recording {
                 }
             }
         };
-        emit(&mut self.current.stream);
+        // `WINMAC_RAIN_LAYER`: raindrops go into their layer when the pass ends, not into the scene.
+        let layer = geometry.is_none() && crate::metal::rain_layer::takes(self.pass_shape.size) && p.rain_layer();
+        if !layer {
+            emit(&mut self.current.stream);
+        }
+        if !layer && crate::metal::rain_layer::repeated(p.stages.iter().map(|(s, _)| s.hash.as_str())) {
+            let again = crate::metal::rain_layer::repeats();
+            for &(x, y) in again {
+                self.current.stream.viewports(&crate::metal::rain_layer::moved(&self.viewports, x, y));
+                emit(&mut self.current.stream);
+            }
+            if !again.is_empty() {
+                self.current.stream.viewports(&self.viewports);
+            }
+        }
         if geometry.is_none() {
-            self.capture_wire(p, &emit);
+            self.keep_draw(p, &emit, layer);
         }
         true
     }
@@ -4818,6 +4993,17 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn rt_only_keeps_heap_ray_query_walks_and_drops_unreplaced_walks() {
+        assert!(drop_unreplaced_walk(true, true, true, false, false));
+        assert!(!drop_unreplaced_walk(true, true, true, false, true));
+        assert!(!drop_unreplaced_walk(true, true, true, true, false));
+        assert!(!drop_unreplaced_walk(true, true, true, true, true));
+        assert!(!drop_unreplaced_walk(false, true, true, false, false));
+        assert!(!drop_unreplaced_walk(true, false, true, false, false));
+        assert!(!drop_unreplaced_walk(true, true, false, false, false));
+    }
 
     #[test]
     fn stage_constants_keep_offsets_and_clear_reused_words() {

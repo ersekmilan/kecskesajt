@@ -171,13 +171,14 @@ echo "building FEX ARM64EC translator ($JOBS jobs)"
 ninja -C "$OUT/build-arm64ec" -j"$JOBS" arm64ecfex
 
 # 5. Configure and build native ARM64 macOS Unix helpers (`libarm64ecfex.so`, `libwow64fex.so`).
-if [[ ! -f $OUT/build-unix/build.ninja ]]; then
-    echo "configuring FEX macOS UnixLib"
-    cmake -G Ninja -S "$SRC/Source/Windows/UnixLib" -B "$OUT/build-unix" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-        -DCMAKE_OSX_ARCHITECTURES=arm64
-fi
+# An SDK may lack thread_set_x86_64_compat (weak_import alone still fails to link), so -U leaves it to the running
+# macOS. Configured every time, so that a build folder left by a failed link gets the flag too.
+echo "configuring FEX macOS UnixLib"
+cmake -G Ninja -S "$SRC/Source/Windows/UnixLib" -B "$OUT/build-unix" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-U,_thread_set_x86_64_compat
 echo "building FEX macOS UnixLib ($JOBS jobs)"
 ninja -C "$OUT/build-unix" -j"$JOBS" arm64ecfex_unixlib wow64fex_unixlib
 

@@ -202,9 +202,17 @@ say "Metal Shader Converter (arm64) ready at $MSC_LIB"
 # 6. Build and sign native ARM64 Wine 12 + FEX (using a drop-in signed wine.app loader if
 # available, else auto-detecting your Apple Development identity & provisioning profile).
 WINE_APP="$WINE_DIR/lib/wine/aarch64-unix/wine.app"
+# A build made with another set of Wine patches (build-wine-arm64.sh stamps it) is brought up to date; only what they
+# change compiles again. Without a stamp it cannot be told, and the build stays.
+WINE_PATCHES=("$ROOT"/tools/macos/patches-wine12/*.patch(N))
+WINE_PATCHES_STAMP="$ALIAS/target/wine-arm64-src/.winmac-patches-sha"
+wine_patches_current() {
+  [[ ! -f $WINE_PATCHES_STAMP ]] || (( ! ${#WINE_PATCHES} )) ||
+    [[ $(<"$WINE_PATCHES_STAMP") == "$(cat "${WINE_PATCHES[@]}" | shasum -a 256 | awk '{print $1}')" ]]
+}
 if [[ ${WINMAC_REBUILD_WINE:-0} != 1 && -x $WINE_DIR/bin/wine && -x $WINE_APP/Contents/MacOS/wine ]] &&
    codesign --verify --deep "$WINE_APP" > /dev/null 2>&1 &&
-   WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1; then
+   WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1 && wine_patches_current; then
   say "native ARM64 Wine 12 already built and signed at $WINE_DIR"
 else
   # 6a. Check for a drop-in pre-signed/notarized wine.app loader (no Apple Developer account needed).

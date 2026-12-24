@@ -420,6 +420,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And instances in places of their own (`WINMAC_METAL_RT_TOP_REFIT`); off, nothing.
+    let key = if winmac_shader::emit::ray_places() {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"ray places");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`WINMAC_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -615,6 +624,34 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"thread counts");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And 64-bit image maxima and minima as the host's own atomics (`WINMAC_NATIVE_ATOMICS=1`); off, nothing.
+    let key = if options.atomic_native {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native atomics");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And rays with an infinite component or no direction taken as misses
+    // (`WINMAC_RAY_STRICT=1`); off, nothing.
+    let key = if options.ray_strict {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"ray strict");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And NaN tests on the bits (`WINMAC_NAN_BITS=1`); off, nothing.
+    let key = if options.nan_bits {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"nan bits");
         *h.finalize().as_bytes()
     } else {
         key
@@ -838,6 +875,9 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         uniform_first: crate::mac_switches::uniform_first(),
+        atomic_native: atomic_locks() && crate::mac_switches::native_atomics(),
+        ray_strict: crate::mac_switches::ray_strict(),
+        nan_bits: crate::mac_switches::nan_bits(),
         halves_order: false,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
@@ -878,13 +918,36 @@ fn conservative_hiz(container: &[u8]) -> bool {
 }
 
 /// Whether the positions' pool is on (`WINMAC_METAL_RT_POSITIONS_MB`, `crate::metal::rt`): a translation that
-/// reads its hits' vertices from it is used only then.
+/// reads its hits' vertices from it is used only then. The native shader preparation (macOS) has no pool and answers
+/// as the game will: the answer is in the key, and the game does not find entries made under the other one.
 fn positions_pool() -> bool {
     #[cfg(windows)]
     return crate::metal::rt::positions_on();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return crate::mac_switches::rt_positions_mb() != 0;
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
+
+/// Code words of a program to replace before it is translated (old, new), each in the program exactly once; the changed
+/// program is cached under a key of its own. Only `WINMAC_RAIN_LAYER`'s two ([`RAIN_LAYER`]).
+fn code_edits(container: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    if !crate::mac_switches::rain_layer() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    let of_program = RAIN_LAYER.iter().filter(|(h, ..)| hash.starts_with(h));
+    let edits: Vec<_> = of_program.map(|(_, old, new)| (old.to_le_bytes().to_vec(), new.to_le_bytes().to_vec())).collect();
+    (!edits.is_empty()).then_some(edits)
+}
+
+/// `WINMAC_RAIN_LAYER`: the pixel programs of a raindrop's refraction and of its colour, and the one code word that is
+/// another then. It moves 1 into the second output's alpha; the layer needs there what the drop lets through (of the
+/// colour's three parts, the green one).
+pub(crate) const RAIN_LAYER: [(&str, u32, u32); 2] = [
+    ("89e9ab1395b5d1c9", 0x7E10_02F2, 0x7E10_030F), // v_mov_b32 v8, 1.0: v15
+    ("175b7bea0cfc9a9c", 0x7E16_02F2, 0x7E16_0301), // v_mov_b32 v11, 1.0: v1
+];
 
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
@@ -898,6 +961,7 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: winmac_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    let edits = code_edits(container);
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
@@ -933,9 +997,15 @@ pub(crate) fn host_shader_with(
     let translate = |c: &[u8]| {
         // The water's and the fog classifier's fixes wrap every translation of this program (below).
         let translate = |opts: winmac_shader::emit::Options| {
-            winmac_shader::emit::with_postfx_strips(strips, || {
+            winmac_shader::native::CODE_EDITS.set(edits.clone().unwrap_or_default());
+            let made = winmac_shader::emit::with_postfx_strips(strips, || {
                 winmac_shader::emit::with_water_fixes(water || fog, || winmac_shader::emit::translate_with(c, opts))
-            })
+            });
+            winmac_shader::native::CODE_EDITS.set(Vec::new());
+            if edits.is_some() {
+                tracing::info!(hash = %&blake3::hash(c).to_hex()[..16], changed = winmac_shader::native::CODE_EDITED.take(), "WINMAC_RAIN_LAYER: a program of the drops translated for the layer");
+            }
+            made
         };
         let made = translate(options);
         // A translation that reads its hits' vertices reads them from the positions' pool
@@ -947,6 +1017,7 @@ pub(crate) fn host_shader_with(
                 let hash = blake3::hash(c).to_hex()[..16].to_owned();
                 tracing::info!(hash = %hash, "ray queries: not used for this program: it reads its hits' vertices and there is no positions' pool (WINMAC_METAL_RT_POSITIONS_MB)");
                 let _ = winmac_shader::emit::queries::last_why();
+                let _ = winmac_shader::emit::queries::last_taken();
                 let plain = winmac_shader::emit::Options { ray_queries: false, ..options };
                 translate(plain)
             }
@@ -956,8 +1027,9 @@ pub(crate) fn host_shader_with(
         if options.ray_queries {
             let hash = blake3::hash(c).to_hex()[..16].to_owned();
             let slots = winmac_shader::emit::queries::SLOT_STRUCTURE..winmac_shader::emit::queries::SLOT_STRUCTURE + winmac_shader::emit::queries::STRUCTURES;
+            let taken = winmac_shader::emit::queries::last_taken();
             match (&made, winmac_shader::emit::queries::last_why()) {
-                (Ok(h), _) if h.root_srvs.iter().any(|s| slots.contains(s)) => {
+                (Ok(h), _) if taken || h.root_srvs.iter().any(|s| slots.contains(s)) => {
                     tracing::info!(hash = %hash, "ray queries: the program's walks are translated as host ray queries")
                 }
                 (_, Some(why)) => tracing::info!(hash = %hash, why = %why, "ray queries: not used for this program"),
@@ -979,6 +1051,13 @@ pub(crate) fn host_shader_with(
         }
     }
     let build = translation_build(options);
+    let edited = edits.as_ref().map(|e| {
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        e.iter().for_each(|(old, new)| { h.update(old).update(new); });
+        *h.finalize().as_bytes()
+    });
+    let build = edited.as_ref().unwrap_or(build);
     // A program `WINMAC_SHADER_REPLACE` names: its translation under a key of its own, with its
     // replacement's bytes in it (`crate::shader_replace::cache_key`); unset, the key is as before.
     let replaced = crate::shader_replace::cache_key(container).map(|replacement| {

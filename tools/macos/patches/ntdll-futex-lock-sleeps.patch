@@ -1,0 +1,55 @@
+ntdll: waiters for the wait-on-address lock sleep once a short spin fails.
+
+RtlWaitOnAddress, RtlWakeAddressSingle and RtlWakeAddressAll keep their
+waiters in 256 queues, each behind a spin lock that is held for a few
+instructions. The lock only spins. On macOS Wine gives a thread of idle
+priority the lowest Mach priority, so such a thread taken off its core
+with the lock held is not run again while the threads waiting for the lock
+keep the cores busy.
+
+Seen on an M4 Pro (14 cores, macOS 27): a title thread of idle priority
+(1, base -15) was in RtlWakeAddressSingle's list_remove, waking a
+DirectStorage worker, and 12 to 14 of WinMac's 14 DirectStorage workers
+(priority 10) were in spin_lock for the same queue. No frame was made for
+about 60 s, every core was busy, and the title crashed in its own code
+30 s in.
+
+Now a waiter spins 1024 times, then sleeps: 50 us eight times, then 1 ms at
+a time. The cores it gives up let the holder run. An uncontended lock and
+a short wait are as before.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -844,11 +844,29 @@
+ 
+     return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
+ }
++
++/* The lock is held for a few instructions, so a short spin gets it. A spin that
++ * goes on means the holder was taken off its core with the lock held. A holder
++ * of the lowest priority is then not run again while the waiters keep the cores
++ * busy, so they sleep instead: 50 us eight times, then 1 ms at a time. */
++#define FUTEX_SPINS 1024
++#define FUTEX_SHORT_SLEEPS 8
+ 
+ static void spin_lock( LONG *lock )
+ {
++    unsigned int tries = 0;
++
+     while (InterlockedCompareExchange( lock, -1, 0 ))
+-        YieldProcessor();
++    {
++        if (++tries <= FUTEX_SPINS) YieldProcessor();
++        else
++        {
++            LARGE_INTEGER delay;
++
++            delay.QuadPart = tries <= FUTEX_SPINS + FUTEX_SHORT_SLEEPS ? -500 : -10000;
++            NtDelayExecution( FALSE, &delay );
++        }
++    }
+ }
+ 
+ static void spin_unlock( LONG *lock )

@@ -73,7 +73,7 @@ fi
 d WINMAC_MAPDATA_BUDGET 40;       d WINMAC_COPY_ORDER split
 d WINMAC_BATCH_CLAMPS 1
 # The switches that name the title's shader programs (WINMAC_UAV_SIZE_LEVEL0, WINMAC_HALVES_WHOLE_WAVE_LDS,
-# WINMAC_NO_DEPTH_WRITE, WINMAC_TEXTURE_BACK) take their defaults from the title profile's [shaders]
+# WINMAC_TEXTURE_BACK) take their defaults from the title profile's [shaders]
 # (crates/winmac-gpu/src/title_defaults.rs); one set here wins.
 d WINMAC_HEAP_LOCKS 1;            d WINMAC_HEAP_SYNC_THREADS 4
 d WINMAC_ASYNC_SUBMIT 1;          d WINMAC_ASYNC_PREWARM 1
@@ -209,6 +209,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # half its wired limit the driver unwires and rewires 8 to 12 GiB at submissions, 100 to 240 ms with the GPU idle
   # (frames over 100 ms from 140 to 18, 21.3 -> 25.2 fps; 0.4 to 1.7 GiB more stays wired). 0 turns it off.
   d WINMAC_METAL_RESIDENCY_DETACH 1
+  # Shared buffer heaps of 32 MiB in place of 256. A new heap is wired when the set is committed, on the submit thread or
+  # with its lock held, and the frame waits: 46 ms on average for 256 MiB, 8 for 64, 4 for 32 (Apple family 10, 24 GB
+  # M5 Pro, the same 7 minutes over the map each; longest wait 57, 25 and 16 ms). Other families are not measured.
+  # The 16gb set has 64: on a 16 GB M5 Air 32 cut the waits too, and ran slower (18.2 against 15.6 fps, two rounds).
+  if [ "${WINMAC_SET:-}" = 16gb ]; then d WINMAC_METAL_BUF_HEAP_MB 64; else d WINMAC_METAL_BUF_HEAP_MB 32; fi
   # Title commits of 64 MiB or more are wrapped as 32 MiB steps made resident only once used, so memory the title
   # commits and never writes is not wired (wired memory 15.9 -> 14.3 GiB, far fewer memory-pressure warnings). 0 turns it off.
   d WINMAC_METAL_LAZY_RESIDENCY 1
@@ -317,8 +322,19 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Spacing is on by default only on Apple family 10, where it was measured with projection. On an M4 Max (family 9,
   # MetalFX interpolation, #250) it held pacing at 50 ms / 20 fps for a whole session with 34.9 ms frames otherwise;
   # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
-  fg_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null) || fg_family=0
+  # tools/macos/setup-arm64.sh alone makes no target/metal, only the ARM64 bridge's folder: the same program is in there.
+  fg_family=0
+  for fg_dir in metal metal-arm64; do
+    fg_family=$("$(dirname "$0")/../../target/$fg_dir/gpu-family" 2> /dev/null) && break
+    fg_family=0
+  done
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
+  # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
+  # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved
+  # work 40,000 times on Apple family 10 (M5 Pro): locks 27 times over 50 ms, 362 at most; atomics never over 7, the
+  # same picture. Family 9 not measured; families 7 and 8 keep the locks. 0 turns it off.
+  if [ "${fg_family:-0}" -ge 1009 ] 2> /dev/null; then d WINMAC_NATIVE_ATOMICS 1; fi
   # The translator's shorter 16-bit float roundings, the same bits as its default ones. Measured on Apple family 10
   # only (24 GB M5 Pro, 18 Dec 2026: hardware rays, FSR 4 Lite, 1920x1080, Balanced, frame generation off): GPU time
   # 30.4 -> 27.6 ms a frame standing still and 43.9 -> 41.2 ms looking at a crowd, no GPU error. On for every family
@@ -349,6 +365,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_HALVES_FAST_FIRST 1
   d WINMAC_HALVES_GROUP_SKIP 1
   d WINMAC_SHADER_CLEAN 1
+  # The clean-up passes from 64 up give the same results in less GPU time. Measured on Apple family 9 (M4 Pro) and 10
+  # (M5 Pro) only, so other families keep the passes they had.
+  case "$fg_family" in 1009|1010) ;; *) d WINMAC_SHADER_CLEAN_PASSES 31 ;; esac
+  # With hardware rays the top-level structures are updated where they stand, 12 times in a row at most, in place of
+  # being built each frame. Measured on Apple family 10 (M5 Pro) only.
+  if [ "$fg_family" = 1010 ] && [ "${WINMAC_METAL_RT:-}" = only ]; then d WINMAC_METAL_RT_TOP_REFIT 12; fi
   d WINMAC_METAL_REFLECTION_OPT 1
   d WINMAC_SHADOW_26 1
   # Metal 4: command queue with inline MetalFX, exact-box blit coalescing, Metal 4 pipeline compiler (families 7 and 8
@@ -360,7 +382,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL4_CMD 1
   d WINMAC_MTL4_BLIT_COALESCE 2
   d WINMAC_MTL4_FX 1
-  d WINMAC_METAL_MTL4_COMPILER 1
+  # On macOS 26 the Metal 4 pipeline compiler ended the game at the start with a divide by zero inside Metal (#484, M4,
+  # Apple family 9: starts with 0), so the Metal 3 compiler is kept there. sw_vers can name macOS 26 "16".
+  macos_major=$(sw_vers -productVersion 2>/dev/null || true); macos_major=${macos_major%%.*}
+  case "$macos_major" in
+    16|26) d WINMAC_METAL_MTL4_COMPILER 0 ;;
+    *) d WINMAC_METAL_MTL4_COMPILER 1 ;;
+  esac
   d WINMAC_METAL_FWD_PROGRESS 2
   d WINMAC_METAL_CONTENTION_RELIEF 1
   # Converter: no bounds checks (already off on family 10) and no inserted loop yields. On families 7 and 8 a stray
@@ -369,7 +397,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_IR_YIELD 0
   # Barriers: targeted compute barriers in place of serial compute, enhanced-barrier no-op filter and stage/access
   # scoping, one clamp pass.
-  d WINMAC_METAL_SERIAL_COMPUTE 0
+  # 0 needs the barrier of the second switch: with that list emptied by hand, `direct` stays.
+  if [ -n "${WINMAC_METAL_BARRIER_AFTER_PIPES-unset}" ]; then
+    d WINMAC_METAL_SERIAL_COMPUTE 0
+  else
+    d WINMAC_METAL_SERIAL_COMPUTE direct
+  fi
   d WINMAC_METAL_BARRIER_AFTER_PIPES d511f57ab09c0a90
   d WINMAC_METAL_BARRIER_FILTER 1
   d WINMAC_METAL_SCOPED_BARRIERS 1
@@ -391,6 +424,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_XINPUT_ASYNC 1
   d WINMAC_METALFX_FG_PROJECT 1
   d WINMAC_METALFX_FG_EDGE 1
+  # Generated frames made by one step that checks each motion against both rendered frames, in place of MetalFX and the
+  # guards: far less tearing under the car, at poles and overhead wires, for 1.6 ms of GPU a frame against 3.3 of MetalFX.
+  # Played on Apple family 10 (M5 Pro) only, and it acts there only (it needs FG_PROJECT). Lane lines close behind the car
+  # can still break in daylight. 0 turns it off; swap changes over every 8 s, with a green dot while it is on.
+  d WINMAC_METALFX_FG_SETTLE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
   # calls into Wine (guard-lock waits 43.4 -> 10.7 ms a frame, 20.6 -> 22.0 fps). It changes every path that protects
   # title memory: a stale texture, a freeze or a crash in a write would be this, 0 to rule out.
@@ -398,6 +436,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # The window is drawn at the display's own pixels (two a point on a Retina display) instead of macOS doubling a
   # drawable of one pixel a point. Black screens with it were reported on one Mac: 0 turns it off.
   d WINMAC_METAL_RETINA 1
+  # How the finished picture is scaled to those pixels. Nearest doubles some columns and rows and not others at 1.58 or 1.75
+  # times, so every edge and the HUD's text come out uneven. MetalFX spatial where it was measured (Apple family 10, 20 Dec
+  # 2026, 16-core M5 Pro, 1728x1080 to 2915x1822: 0.5 to 0.6 ms a frame, 0.5 to 1.1 ms with frame generation, which scales
+  # twice as many pictures); linear elsewhere, one read a pixel as nearest has. A picture as large as its place on the
+  # screen is drawn as it is. nearest gives the old picture.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_METAL_PRESENT_FILTER metalfx; else d WINMAC_METAL_PRESENT_FILTER linear; fi
   # Left off: WINMAC_WATCH_TAKE_MANY, WINMAC_WATCH_BATCHES, WINMAC_METAL_UNMAP_BATCH and WINMAC_METAL_PUMP_WRAP_CACHE
   # (no frame rate gained, three times the write faults) and WINMAC_WATCH_READ_AHEAD (it opened no block ahead).
   # A copy that names a mip level WINMAC_METAL_TEX_MIP_DROP left out goes on with the texture made again whole, where the

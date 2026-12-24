@@ -44,7 +44,7 @@
 //! shares its source's structure (`crate::rt`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -130,26 +130,17 @@ impl Drop for Buffer {
     }
 }
 
-/// `Runs`: free runs of a range of bytes, best fit in O(log N): `by_addr` maps
-/// offset to length for coalescing, `by_size` orders `(length, offset)`.
-struct Runs {
-    by_addr: BTreeMap<u64, u64>,
-    by_size: BTreeSet<(u64, u64)>,
-}
+/// `Runs`: free runs of a range of bytes, taken first fit: offset to length, none
+/// touching another.
+struct Runs(BTreeMap<u64, u64>);
 
 impl Runs {
-    fn new(len: u64) -> Self {
-        Self { by_addr: BTreeMap::from([(0, len)]), by_size: BTreeSet::from([(len, 0)]) }
-    }
-
-    /// The smallest free run of at least `len` bytes.
+    /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
-        let &(free, at) = self.by_size.range((len, 0)..).next()?;
-        self.by_size.remove(&(free, at));
-        self.by_addr.remove(&at);
+        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
+        self.0.remove(&at);
         if free > len {
-            self.by_addr.insert(at + len, free - len);
-            self.by_size.insert((free - len, at + len));
+            self.0.insert(at + len, free - len);
         }
         Some(at)
     }
@@ -157,20 +148,17 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.by_addr.range(..at).next_back()
+        if let Some((&before, &l)) = self.0.range(..at).next_back()
             && before + l == at
         {
-            self.by_addr.remove(&before);
-            self.by_size.remove(&(l, before));
+            self.0.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.by_addr.remove(&(at + len)) {
-            self.by_size.remove(&(l, at + len));
+        if let Some(l) = self.0.remove(&(at + len)) {
             n += l;
         }
-        self.by_addr.insert(from, n);
-        self.by_size.insert((n, from));
+        self.0.insert(from, n);
     }
 }
 
@@ -251,23 +239,11 @@ fn settle() {
     let finished = super::memory::finished_frame();
     let done: Vec<(u64, u64, u64, u64)> = {
         let mut resting = RESTING.lock().unwrap_or_else(|e| e.into_inner());
-        if resting.is_empty() {
-            return;
-        }
-        let mut ready = Vec::new();
-        let mut i = 0;
-        while i < resting.len() {
-            if resting[i].0 + RESTING_FRAMES <= finished {
-                ready.push(resting.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        ready
+        let (done, wait) = resting.drain(..).partition(|r| r.0 + RESTING_FRAMES <= finished);
+        *resting = wait;
+        done
     };
-    if !done.is_empty() {
-        give_back(p, &done);
-    }
+    give_back(p, &done);
 }
 
 impl Drop for Range {
@@ -282,18 +258,14 @@ impl Drop for Range {
     }
 }
 
-/// The pool's size asked for: `WINMAC_METAL_RT_POSITIONS_MB` (1 to 4095: an offset is a dword),
-/// under `WINMAC_METAL_RT=1`; a test's ([`positions_for_test`]).
+/// The pool's size asked for ([`crate::mac_switches::rt_positions_mb`]); a test's ([`positions_for_test`]).
 static POOL_MB: AtomicU64 = AtomicU64::new(u64::MAX);
 static POOL: OnceLock<Option<Pool>> = OnceLock::new();
 
 fn pool_mb() -> u64 {
     let mut mb = POOL_MB.load(Ordering::Relaxed);
     if mb == u64::MAX {
-        mb = std::env::var("WINMAC_METAL_RT_POSITIONS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| (1..=4095).contains(mb)).unwrap_or(0);
-        if !crate::mac_switches::metal_rt() {
-            mb = 0;
-        }
+        mb = crate::mac_switches::rt_positions_mb();
         POOL_MB.store(mb, Ordering::Relaxed);
     }
     mb
@@ -311,7 +283,7 @@ fn pool() -> Option<&'static Pool> {
                 buffer: super::pages::Ours::new(size as usize)?,
                 counts: super::pages::Ours::new(1 << 16)?,
                 size,
-                state: Mutex::new(PoolState { free: Runs::new(size), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
+                state: Mutex::new(PoolState { free: Runs(BTreeMap::from([(0, size)])), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
             })
         })();
         match &made {
@@ -425,8 +397,10 @@ pub(crate) struct Built {
     shape: Vec<[u64; 6]>,
     /// Metal's size query result. A size match never implies unchanged geometry or instances.
     sizes: [u64; 3],
-    /// Consecutive eligible updates, including scheduled full builds.
+    /// Consecutive eligible updates, including scheduled full builds. A top level: refits since its last full build.
     updates: u32,
+    /// A top level under [`top_refits`]: how its instances lie in it.
+    places: Option<Arc<Places>>,
     /// A bottom level built to allow compaction: where its compacted size is written.
     compacted: Option<Arc<SizeSlot>>,
 }
@@ -480,6 +454,8 @@ pub(crate) enum Kept {
 static MAP: RwLock<BTreeMap<u64, Arc<Built>>> = RwLock::new(BTreeMap::new());
 /// Bumped on every mutation to [`MAP`] so per-thread lookup caches invalidate without locking.
 static MAP_GEN: AtomicU64 = AtomicU64::new(1);
+/// Bumped only when a top-level (`Built::top`) entry in [`MAP`] changes.
+static TOP_GEN: AtomicU64 = AtomicU64::new(1);
 
 const LIVE_CACHE_LEN: usize = 4;
 
@@ -557,17 +533,21 @@ fn publish_batch(pending: &mut Vec<(u64, Option<Arc<Built>>)>) {
     }
     let mut displaced: Vec<Arc<Built>> = Vec::with_capacity(pending.len());
     let mut ended_count = 0u64;
+    let mut touched_top = false;
     {
         let mut m = map();
         for (dest, built) in pending.drain(..) {
             match built {
                 Some(b) => {
+                    touched_top |= b.top;
                     if let Some(old) = m.insert(dest, b) {
+                        touched_top |= old.top;
                         displaced.push(old);
                     }
                 }
                 None => {
                     if let Some(old) = m.remove(&dest) {
+                        touched_top |= old.top;
                         ended_count += 1;
                         displaced.push(old);
                     }
@@ -575,11 +555,19 @@ fn publish_batch(pending: &mut Vec<(u64, Option<Arc<Built>>)>) {
             }
         }
         MAP_GEN.fetch_add(1, Ordering::Release);
+        if touched_top {
+            TOP_GEN.fetch_add(1, Ordering::Release);
+        }
     }
     if ended_count != 0 {
         count(C_ENDED, ended_count);
     }
     drop(displaced);
+}
+
+/// Monotonic generation bumped only when a top-level structure changes in [`MAP`].
+pub(crate) fn top_gen() -> u64 {
+    TOP_GEN.load(Ordering::Acquire)
 }
 
 /// The structure named `at`.
@@ -607,8 +595,11 @@ pub(crate) fn ended(at: u64) {
     let gone = {
         let mut m = map();
         let g = m.remove(&at);
-        if g.is_some() {
+        if let Some(ref b) = g {
             MAP_GEN.fetch_add(1, Ordering::Release);
+            if b.top {
+                TOP_GEN.fetch_add(1, Ordering::Release);
+            }
         }
         g
     };
@@ -642,6 +633,9 @@ fn end_range(from: u64, to: u64) -> u64 {
         let removed: Vec<Arc<Built>> = names.into_iter().filter_map(|a| m.remove(&a)).collect();
         if !removed.is_empty() {
             MAP_GEN.fetch_add(1, Ordering::Release);
+            if removed.iter().any(|b| b.top) {
+                TOP_GEN.fetch_add(1, Ordering::Release);
+            }
         }
         removed
     };
@@ -722,6 +716,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                 if let Some(old) = m.remove(&dest) {
                     ended_one = true;
                     MAP_GEN.fetch_add(1, Ordering::Release);
+                    if old.top {
+                        TOP_GEN.fetch_add(1, Ordering::Release);
+                    }
                     displaced.push(old);
                 }
             }
@@ -742,6 +739,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                         shape: from.shape.clone(),
                         sizes: from.sizes,
                         updates: from.updates,
+                        places: from.places.clone(),
                         compacted: from.compacted.clone(),
                     })
                 };
@@ -755,6 +753,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                     displaced.push(old);
                 }
                 MAP_GEN.fetch_add(1, Ordering::Release);
+                if from.top || displaced.iter().any(|b| b.top) {
+                    TOP_GEN.fetch_add(1, Ordering::Release);
+                }
             }
         }
     }
@@ -798,10 +799,231 @@ const FLOAT3: u64 = 30;
 
 /// `MTLAccelerationStructureUsagePreferFastBuild` (2), for D3D12's `PREFER_FAST_BUILD` (8), and
 /// under `WINMAC_METAL_RT_REFIT` `MTLAccelerationStructureUsageRefit` (1) for a bottom level's
-/// `ALLOW_UPDATE` (1).
+/// `ALLOW_UPDATE` (1), and under `WINMAC_METAL_RT_TOP_REFIT` for every top level.
 fn usage(flags: u32, top: bool) -> u64 {
-    usage_with(flags, top, if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_fast_trace() })
+    usage_with(flags, top, if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_fast_trace() }) | u64::from(top && top_refits() > 0)
 }
+
+/// `WINMAC_METAL_RT_TOP_REFIT`: at most so many refits of a top level in a row, then a full build (0: every build is full).
+fn top_refits() -> u32 {
+    if test_switch(16) { 4 } else { crate::mac_switches::metal_rt_top_refit() }
+}
+
+/// The places the top level at `dest` is built with for `n` instances under [`top_refits`]: some room, so that a few more or
+/// fewer keep the count, which a refit may not change, and the room it stands with while that fits.
+fn top_room(dest: u64, n: usize) -> usize {
+    if top_refits() == 0 || n == 0 {
+        return n;
+    }
+    let room = (n + n / 16).next_multiple_of(64);
+    structure(dest).and_then(|s| s.places.as_ref().map(|p| p.now.len())).filter(|&stands| stands >= n && stands <= room + room / 8 + 64).unwrap_or(room)
+}
+
+/// How a top level's instances lie in its places under [`top_refits`]. A refit's tree is only good while each place keeps its
+/// object, and the title gives them in another order each frame: so an instance keeps the place it has, and its record
+/// carries its index in the title's list ([`packed`]).
+pub(crate) struct Places {
+    /// The instances in the title's order: bottom level, position, place ([`NONE`]: no ray can meet it, it has none).
+    list: Vec<Placed3>,
+    /// Each place's position (one nobody has: where its last instance would be).
+    now: Vec<[f32; 3]>,
+    /// The places nobody has.
+    free: Vec<u32>,
+}
+
+type Placed3 = (u64, [f32; 3], u32);
+
+fn apart(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// Whether no ray can meet an instance: no mask, no bottom level, or a transform that flattens it (the title has 30 to 70 of
+/// all zeros). A builder leaves the last kind out of its tree and a refit does not bring the place back, whatever comes to it
+/// (Apple family 10: rays went through the next object there), so none of them gets a place.
+fn unseen(d: &[u32; 16]) -> bool {
+    let m = |k: usize| f32::from_bits(d[k]);
+    let volume = m(0) * (m(5) * m(10) - m(6) * m(9)) - m(1) * (m(4) * m(10) - m(6) * m(8)) + m(2) * (m(4) * m(9) - m(5) * m(8));
+    d[12] >> 24 == 0 || d[14] | d[15] == 0 || !(volume.abs() > 1e-18) || ![3, 7, 11].iter().all(|&k| m(k).abs() < 1e6)
+}
+
+/// Lays `instances` out in `room` places: as `then` has them if this can be a refit (its number in a row), else in the title's
+/// order (`Err`: [`TOP_REFITS`]' reason).
+///
+/// Measured on a day drive's own lists (131 frames, 2,257 and 1,039 instances; Apple family 10, 629,000 rays from around the
+/// camera): refits hit what fresh builds do, for 0.08 against 0.52 ms and 0.06 against 0.48; the rays are 5 to 10 % slower
+/// after ten refits of the larger, 25 % after 20, and not slower in the smaller.
+fn lay_out(then: Option<(&Places, u32)>, instances: &[[u32; 16]], room: usize) -> (Places, Result<u32, usize>) {
+    let seen = |d: &[u32; 16]| (u64::from(d[14]) | u64::from(d[15]) << 32, [d[3], d[7], d[11]].map(f32::from_bits), if unseen(d) { NONE } else { 0 });
+    let mut list: Vec<Placed3> = instances.iter().map(seen).collect();
+    if list.len() > 1 << 16 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(instances = list.len(), "metal rt: a top level has more instances than its 16-bit index tells apart; WINMAC_METAL_RT_TOP_REFIT=0 gives the title's order back"));
+    }
+    let why = match then {
+        Some((then, _)) if then.now.len() != room => 1,
+        None => 1,
+        // (By size, so that the large ones, built in one frame when the title jumps, are not due in one frame again.)
+        Some((_, refits)) if refits >= top_refits() + (room as u32 >> 9) % 4 => 3,
+        Some((then, refits)) => match keep_places(then, &mut list, room) {
+            Some((now, free)) => return (Places { list, now, free }, Ok(refits + 1)),
+            None => 2,
+        },
+    };
+    let mut now: Vec<[f32; 3]> = Vec::with_capacity(room);
+    for e in list.iter_mut().filter(|e| e.2 != NONE) {
+        e.2 = now.len() as u32;
+        now.push(e.1);
+    }
+    // The room left lies among the instances, so that one that comes finds a place near it.
+    let n = now.len();
+    for k in n..room {
+        now.push(if n > 0 { now[(k - n) * n / (room - n)] } else { [0.0; 3] });
+    }
+    (Places { list, now, free: (n as u32..room as u32).collect() }, Err(why))
+}
+
+/// A hash for keys that are addresses and small numbers, made tens of thousands of times a frame.
+#[derive(Default)]
+struct Mix(u64);
+
+impl std::hash::Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        let x = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = x ^ (x >> 29);
+    }
+}
+
+type Mixed<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Mix>>;
+
+/// Old instances under a key, those of one key as a chain in their order: the first by key, and each one's next.
+struct Chains<K> {
+    first: Mixed<K, u32>,
+    next: Vec<u32>,
+}
+
+impl<K: std::hash::Hash + Eq> Chains<K> {
+    fn new(n: usize, keys: impl DoubleEndedIterator<Item = (usize, K)>) -> Self {
+        let mut c = Chains { first: Mixed::with_capacity_and_hasher(n, Default::default()), next: vec![NONE; n] };
+        for (k, key) in keys.rev() {
+            c.next[k] = c.first.insert(key, k as u32).unwrap_or(NONE);
+        }
+        c
+    }
+
+    /// Takes the nearest under `key` out of its chain, by `distance`, if one is under `within`; the first one under `enough` will do.
+    fn take(&mut self, key: K, within: f32, enough: f32, distance: impl Fn(usize) -> f32) -> Option<usize> {
+        let first = self.first.get_mut(&key)?;
+        let (mut before, mut at, mut best) = (NONE, *first, (within, NONE, NONE));
+        while at != NONE && best.0 > enough {
+            let d = distance(at as usize);
+            if d < best.0 {
+                best = (d, before, at);
+            }
+            (before, at) = (at, self.next[at as usize]);
+        }
+        let (_, before, found) = best;
+        if found == NONE {
+            return None;
+        }
+        let rest = self.next[found as usize];
+        if before == NONE { *first = rest } else { self.next[before as usize] = rest }
+        Some(found as usize)
+    }
+}
+
+/// [`lay_out`] for a refit: fills in the places of `list`; every place's position now, and the free ones. None: too much is new.
+fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
+    let old = &then.list;
+    let had = |k: &usize| old[*k].2 != NONE;
+    // Positions are the camera's: all that stands still moves by the same each frame. That is the middle of how far those
+    // moved whose bottom level only they had. It does the tree no harm, the whole of it moves.
+    let mut lone: Mixed<u64, u32> = Mixed::with_capacity_and_hasher(old.len(), Default::default());
+    for k in (0..old.len()).filter(had) {
+        lone.entry(old[k].0).and_modify(|v| *v = NONE).or_insert(k as u32);
+    }
+    let mut moves: [Vec<f32>; 3] = Default::default();
+    for e in list.iter().filter(|e| e.2 != NONE) {
+        if let Some(&k) = lone.get(&e.0).filter(|&&k| k != NONE) {
+            for (c, m) in moves.iter_mut().enumerate() {
+                m.push(e.1[c] - old[k as usize].1[c]);
+            }
+            if moves[0].len() > 100 {
+                break;
+            }
+        }
+    }
+    let camera = moves.map(|mut m| {
+        m.sort_by(f32::total_cmp);
+        m.get(m.len() / 2).copied().unwrap_or(0.0)
+    });
+    let mut now: Vec<[f32; 3]> = then.now.iter().map(|p| std::array::from_fn(|c| p[c] + camera[c])).collect();
+    // Whoever stands still is found by its bottom level and its spot (a cell of half a metre), whatever the order: nearly all.
+    // (One number of both. Should two ever meet in it, the wrong one keeps the place warm for the other: no ray sees that.)
+    let spot = |level: u64, at: &[f32; 3]| at.iter().fold(level, |h, c| (h ^ (c * 2.0).floor() as i32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23));
+    let mut still = Chains::new(old.len(), (0..old.len()).filter(had).map(|k| (k, spot(old[k].0, &now[old[k].2 as usize]))));
+    let mut taken = vec![false; old.len()];
+    let mut left = Vec::new();
+    for (i, e) in list.iter_mut().enumerate().filter(|(_, e)| e.2 != NONE) {
+        match still.take(spot(e.0, &e.1), 0.01, 1e-4, |k| apart(&now[old[k].2 as usize], &e.1)) {
+            Some(k) => (e.2, taken[k]) = (old[k].2, true),
+            None => left.push(i),
+        }
+    }
+    // The rest take the place of the nearest one left of their bottom level within 8 m: they moved, or stand at a cell's edge.
+    let mut moved = Chains::new(old.len(), (0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| (k, old[k].0)));
+    let mut new = Vec::new();
+    for i in left {
+        let e = &mut list[i];
+        match moved.take(e.0, 64.0, 1e-4, |k| apart(&now[old[k].2 as usize], &e.1)) {
+            Some(k) => (e.2, taken[k]) = (old[k].2, true),
+            None => new.push(i),
+        }
+        if new.len() > room / 16 {
+            return None;
+        }
+    }
+    let mut free = then.free.clone();
+    free.extend((0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| old[k].2));
+    TOP_REFITS[4].fetch_add(new.len() as u64, Ordering::Relaxed);
+    for i in new {
+        let near = (0..free.len()).min_by(|&a, &b| apart(&now[free[a] as usize], &list[i].1).total_cmp(&apart(&now[free[b] as usize], &list[i].1)))?;
+        list[i].2 = free.swap_remove(near);
+    }
+    for e in list.iter().filter(|e| e.2 != NONE) {
+        now[e.2 as usize] = e.1;
+    }
+    Some((now, free))
+}
+
+/// The title's index of an instance, 16 bits, goes into the top bytes of its ID and its contribution, both 24 bits:
+/// a ray program reads it back from there (`winmac_shader::emit::ray_places`).
+fn packed(index: usize, id: u32, contribution: u32) -> (u32, u32) {
+    if top_refits() == 0 { (id, contribution) } else { (id | (index as u32 >> 8 & 0xFF) << 24, contribution | (index as u32 & 0xFF) << 24) }
+}
+
+/// The places a top level stands with, and those its arrays' own buffer has room for ([`Built::side`]).
+#[cfg(test)]
+pub(crate) fn top_room_for_test(dest: u64) -> (usize, Option<usize>) {
+    let s = structure(dest).expect("a top level");
+    (s.places.as_ref().map_or(0, |p| p.now.len()), s.side.as_ref().map(|s| s.1))
+}
+
+#[cfg(test)]
+pub(crate) fn top_refit_counts() -> [u64; 4] {
+    std::array::from_fn(|i| TOP_REFITS[i].load(Ordering::Relaxed))
+}
+
+/// Top levels under [`top_refits`]: refits; built in full as new or with other room, for too much that is new, as due; the new
+/// instances of all refits.
+static TOP_REFITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`usage`] under `WINMAC_METAL_RT_FAST_TRACE` = `fast`: `MTLAccelerationStructureUsagePreferFastIntersection`
 /// (16) in place of the fast build for every top level (1 and 2), and (2) for a bottom level the title asks to
@@ -812,7 +1034,7 @@ fn usage_with(flags: u32, top: bool, fast: u8) -> u64 {
 }
 
 thread_local! {
-    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh).
+    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh, 4 refits of top levels, 5 their arrays in buffers that stay).
     static TEST_SWITCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -867,7 +1089,7 @@ const SIZES_BYTES: u64 = 1 << 20;
 
 fn sizes() -> Option<&'static Sizes> {
     static MADE: OnceLock<Option<Sizes>> = OnceLock::new();
-    MADE.get_or_init(|| Some(Sizes { buffer: super::pages::Ours::new(SIZES_BYTES as usize)?, free: Mutex::new(Runs::new(SIZES_BYTES)) }))
+    MADE.get_or_init(|| Some(Sizes { buffer: super::pages::Ours::new(SIZES_BYTES as usize)?, free: Mutex::new(Runs(BTreeMap::from([(0, SIZES_BYTES)]))) }))
         .as_ref()
 }
 
@@ -940,12 +1162,16 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         shape: from.shape.clone(),
         sizes: from.sizes,
         updates: from.updates,
+        places: from.places.clone(),
         compacted: None,
     });
     let displaced = {
         let mut m = map();
         let old = m.insert(dest, built.clone());
         MAP_GEN.fetch_add(1, Ordering::Release);
+        if built.top || old.as_ref().is_some_and(|b| b.top) {
+            TOP_GEN.fetch_add(1, Ordering::Release);
+        }
         old
     };
     drop(displaced);
@@ -1618,7 +1844,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             let usage = usage(p.job.flags, p.job.top);
             let mut desc = RtDesc {
                 top: u64::from(p.job.top),
-                count: if p.job.top { p.job.instances.len().max(1) as u64 } else { p.words.len() as u64 },
+                count: if p.job.top { top_room(p.job.dest, p.job.instances.len()).max(1) as u64 } else { p.words.len() as u64 },
                 geometries: p.words.as_ptr() as u64,
                 usage,
                 ..Default::default()
@@ -1707,6 +1933,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 shape: Vec::new(),
                 sizes: [0; 3],
                 updates: 0,
+                places: None,
                 compacted: None,
             });
             pending.push((job.dest, Some(built)));
@@ -1716,10 +1943,10 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         // Into the object that stands at the address when it is this level's and large
         // enough, as the console builds in place; else a new one, and the old one goes when
         // nothing names it.
-        let ordered = job.top && crate::mac_switches::metal_rt_ordered();
+        let ordered = job.top && (crate::mac_switches::metal_rt_ordered() || test_switch(32));
         let standing = structure(job.dest)
             .filter(|s| s.top == job.top && !s.empty && !s.shared && s.usage == desc.usage && s.object.size >= desc.size)
-            .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= job.instances.len()));
+            .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity as u64 >= desc.count));
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
         // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
         let shape: Vec<_> = words.iter().map(layout).collect();
@@ -1740,6 +1967,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
         }
         let standing_slot = standing.as_ref().and_then(|s| s.compacted.clone());
+        let stood = standing.as_ref().and_then(|s| Some((s.places.clone()?, s.updates)));
         let object = match standing {
             Some(s) => {
                 count(C_IN_PLACE, 1);
@@ -1758,12 +1986,18 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             },
         };
         let built = if job.top {
-            let Some((data, holds, view, ranges)) = instances(m, &job, &object, stand) else {
+            let room = if top_refits() == 0 { job.instances.len() } else { desc.count as usize };
+            let laid = (top_refits() > 0).then(|| lay_out(stood.as_ref().filter(|_| !rehydrate).map(|(p, n)| (&**p, *n)), &job.instances, room));
+            let refits = laid.as_ref().and_then(|l| l.1.ok());
+            let Some((data, holds, view, ranges)) = instances(m, &job, room, &object, stand, laid.as_ref().map(|l| &l.0)) else {
                 count(C_NO_MEMORY, 1);
                 pending.push((job.dest, None));
                 continue;
             };
-            let n = job.instances.len() as u64;
+            if let Some((_, how)) = &laid {
+                TOP_REFITS[how.err().unwrap_or(0)].fetch_add(1, Ordering::Relaxed);
+            }
+            let n = room as u64;
             if ordered && side.is_none() {
                 // The object's own buffer: the header once, here; the rest by each build's copies.
                 let capacity = (n as usize).max(1).next_multiple_of(64);
@@ -1779,13 +2013,14 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 pending_side_copies.push(((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n));
                 pending_side_copies.push(((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n));
             }
-            stream.build_top(object.handle, desc.usage, desc.scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
+            let (how, scratch) = if refits.is_some() { (RT_REFIT, desc.refit_scratch.max(256)) } else { (0, desc.scratch) };
+            stream.build_top(object.handle, desc.usage | how, scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
             count(C_TOPS, 1);
             let built = Arc::new(Built {
                 object, top: true, empty: false, shared: false, usage: desc.usage,
                 data: Some(data), holds, members: n, positions: None, ranges, side,
                 shape: Vec::new(), sizes: [desc.size, desc.scratch, desc.refit_scratch],
-                updates: 0, compacted: None,
+                updates: refits.unwrap_or(0), places: laid.map(|l| Arc::new(l.0)), compacted: None,
             });
             if let Some(view) = view {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
@@ -1817,7 +2052,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
             count(C_BOTTOMS, 1);
             count(C_TRIANGLES, triangles);
-            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, compacted })
+            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, places: None, compacted })
         };
         if rehydrate {
             count(C_REHYDRATES, 1);
@@ -1872,16 +2107,18 @@ const _: () = assert!(size_of::<Record>() == 72);
 /// contributions and the records, each instance's bottom level looked up in the table as it
 /// stands now (the bottom levels of the same call are in it already: a call's structures are
 /// recorded in its order). With it the bottom levels named, and the view of the instances
-/// that name one, if this is the top level the view shows.
+/// that name one, if this is the top level the view shows. `room`: the places it is built with, and `laid`, who has which ([`lay_out`]).
 #[allow(clippy::type_complexity)]
-fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc<Buffer>, Vec<Arc<Object>>, Option<[f32; 6]>, Vec<Arc<Range>>)> {
+fn instances(m: &Metal, job: &Job, room: usize, top: &Object, stand: &StandIn, laid: Option<&Places>) -> Option<(Arc<Buffer>, Vec<Arc<Object>>, Option<[f32; 6]>, Vec<Arc<Range>>)> {
     let n = job.instances.len();
-    let records = records_at(n);
-    let array = array_at(n);
-    let data = Buffer::new(m, array + 4 * n.max(1))?;
+    let records = records_at(room);
+    let array = array_at(room);
+    let data = Buffer::new(m, array + 4 * room.max(1))?;
     let mut ranges: Vec<Arc<Range>> = Vec::new();
     data.write(0, &[top.id, data.gpu + CONTRIBUTIONS_AT as u64]);
-    data.write(COUNT_AT, &[n as u32]);
+    data.write(COUNT_AT, &[room as u32]);
+    // A record nobody's ray meets, where its place is, so that the tree over it stays small.
+    let idle = |at: &[f32; 3]| [1.0, 0.0, 0.0, at[0], 0.0, 1.0, 0.0, at[1], 0.0, 0.0, 1.0, at[2]].map(f32::to_bits);
     // Fill the new shared buffer directly, before publishing it to any command.
     // Each record, contribution and position offset has its own aligned region.
     let mut holds: Vec<Arc<Object>> = vec![stand.object.clone()];
@@ -1940,13 +2177,24 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                     }
                     (object.id, d[12] >> 24, raw_tf)
                 }
-                _ => (stand.object.id, 0, [0u32; 12]),
+                _ => (stand.object.id, 0, laid.map_or([0u32; 12], |l| idle(&l.list[i].1))),
             };
-            let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
-            data.write(records + i * size_of::<Record>(), &[record]);
-            data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
-            data.write(array + 4 * i, &[copy]);
+            let place = laid.map_or(i, |l| l.list[i].2 as usize);
+            if place == NONE as usize {
+                continue;
+            }
+            let (user, contribution) = packed(i, d[12] & 0x00FF_FFFF, d[13] & 0x00FF_FFFF);
+            let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user, bottom: id };
+            data.write(records + place * size_of::<Record>(), &[record]);
+            data.write(CONTRIBUTIONS_AT + 4 * place, &[contribution]);
+            data.write(array + 4 * place, &[copy]);
         }
+    }
+    for &place in laid.map_or(&[][..], |l| &l.free) {
+        let place = place as usize;
+        data.write(records + place * size_of::<Record>(), &[Record { transform: idle(&laid.unwrap().now[place]), options: 0, mask: 0, table: 0, user: 0, bottom: stand.object.id }]);
+        data.write(CONTRIBUTIONS_AT + 4 * place, &[0u32]);
+        data.write(array + 4 * place, &[NONE]);
     }
     stats.publish(job.dest, n as u64);
     // The view shows the scene's top level: the title builds several a frame (in the night
@@ -2048,10 +2296,24 @@ struct Empty {
     data: Arc<Buffer>,
 }
 
+static EMPTY_MADE: OnceLock<Option<Empty>> = OnceLock::new();
+
+/// Header GPU address of an already-built top level at `title`, or the
+/// already-initialized empty top level (0 if neither exists yet). Never
+/// submits GPU work, so safe to call under descriptor-heap locks.
+pub(crate) fn header_now(title: u64) -> u64 {
+    if title != 0
+        && let Some(built) = structure(title).filter(|b| b.top)
+        && let Some(header) = built.header()
+    {
+        return header;
+    }
+    EMPTY_MADE.get().and_then(|e| e.as_ref()).map_or(0, |e| e.data.gpu)
+}
+
 /// Made at the first trace through a view that names nothing, in a submission of its own.
 fn empty(m: &Metal) -> Option<&'static Empty> {
-    static MADE: OnceLock<Option<Empty>> = OnceLock::new();
-    MADE.get_or_init(|| {
+    EMPTY_MADE.get_or_init(|| {
         let stand = stand_in(m)?;
         let mut desc = [RtDesc { top: 1, count: 1, ..Default::default() }];
         if !m.structure_sizes(&mut desc) || desc[0].size == 0 {
@@ -2078,8 +2340,9 @@ fn empty(m: &Metal) -> Option<&'static Empty> {
 
 /// Structures used ahead of their build, by the order the lists reach the GPU's queue: segments
 /// handed over; top levels built in them one of whose bottom levels' builds had not been handed
-/// over (and such bottom levels); structures traced or copied from whose own build had not.
-static AHEAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// over (and such bottom levels); structures traced or copied from whose own build had not; and top
+/// levels refitted whose first build had not.
+static AHEAD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A list's segment is handed to the GPU's queue with what its commands name (`kept`): its
 /// builds count as on the GPU from here, and what it uses that is not is counted. A record
@@ -2092,7 +2355,10 @@ pub(crate) fn handed_over(kept: &[Kept]) {
     AHEAD[0].fetch_add(1, Ordering::Relaxed);
     for k in kept {
         if let Kept::Building(b) = k {
-            b.object.submitted.store(true, Ordering::Relaxed);
+            let before = b.object.submitted.swap(true, Ordering::Relaxed);
+            if !before && b.places.is_some() && b.updates > 0 {
+                AHEAD[4].fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     for k in kept {
@@ -2141,6 +2407,53 @@ pub(crate) fn query_bound(hash: &str, slot: u8, dword: u32, named: bool) {
     }
 }
 
+/// `WINMAC_RAY_EMPTY_PROGRAMS=<hash>,...`: whether program `hash`'s structure slots get the empty top level, so its
+/// rays miss at once (a program whose rays cost more than they show). Adapted from earlier GPL-3.0-or-later projects
+/// (see NOTICE).
+pub(crate) fn empty_program(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list: Vec<String> = std::env::var("WINMAC_RAY_EMPTY_PROGRAMS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(?list, "WINMAC_RAY_EMPTY_PROGRAMS: these programs' rays miss");
+        }
+        list
+    });
+    !list.is_empty() && list.iter().any(|h| h.eq_ignore_ascii_case(hash))
+}
+
+/// Logs the first dispatch of a program that traces through the resource heap.
+pub(crate) fn heap_query_bound(hash: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(hash, "ray queries: a program's first dispatch that traces through the resource heap");
+    }
+}
+
+/// Header GPU address of the empty top-level acceleration structure without
+/// bumping `TRACED` counters.
+pub(crate) fn empty_header() -> Option<u64> {
+    empty(super::metal()?).map(|e| e.data.gpu)
+}
+
+/// Header GPU address and lifetime guard of the built top level at `title` for
+/// resource-heap slots, without bumping `TRACED` or scanning `built.ranges`.
+pub(crate) fn top_for_heap(title: u64) -> Option<(u64, Kept)> {
+    if title == 0 {
+        return None;
+    }
+    let built = structure(title).filter(|b| b.top)?;
+    let header = built.header()?;
+    Some((header, Kept::Built(built)))
+}
+
 /// Structure views bound for a replacement's query since the start: to the top level built at
 /// the address the view names, and to the empty one (no view, or nothing built there).
 static TRACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2149,8 +2462,9 @@ static TRACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `t248+k space1` is given for the title's structure view that names `title`: the header of
 /// the Metal top level built there, with what the list must keep while its dispatch may run;
 /// the empty top level's where the view names nothing or nothing is built there. `None` on a
-/// device with no ray tracing: the dispatch is dropped.
-pub(crate) fn traced(title: Option<u64>, k: u8) -> Option<(u64, u64, Option<Kept>)> {
+/// device with no ray tracing: the dispatch is dropped. `miss`: the empty top level whatever the view names
+/// ([`empty_program`]).
+pub(crate) fn traced(title: Option<u64>, k: u8, miss: bool) -> Option<(u64, u64, Option<Kept>)> {
     // `WINMAC_METAL_RT_TRACE_EMPTY` (a diagnostic): `1`: every structure slot gets the empty top level, so every
     // query misses; `k0` to `k3`: only slot `t248+k` does. Against a run without it, this shows whether a
     // replacement's rays hit anything, and through which of its views.
@@ -2166,7 +2480,8 @@ pub(crate) fn traced(title: Option<u64>, k: u8) -> Option<(u64, u64, Option<Kept
         }
         mask
     });
-    if always_empty & (1 << (k & 3)) == 0
+    if !miss
+        && always_empty & (1 << (k & 3)) == 0
         && let Some(built) = title.and_then(structure).filter(|b| b.top)
         && let Some(header) = built.header()
     {
@@ -2290,10 +2605,10 @@ pub(crate) fn tick() {
     }
     let ra = crate::bvh::rehydrate_answers();
     tracing::info!("metal rt: rehydrate calls {}, of them not answered with success by the console builder {} (the last such answer {:#x})", ra[0], ra[1], ra[2]);
-    let ahead: [u64; 4] = std::array::from_fn(|i| AHEAD[i].load(Ordering::Relaxed));
+    let ahead: [u64; 5] = std::array::from_fn(|i| AHEAD[i].load(Ordering::Relaxed));
     tracing::info!(
-        "metal rt: order: {} segments with structures handed to the queue; top levels built ahead of a bottom level's build {} ({} such bottom levels); structures traced or copied from ahead of their own build {}",
-        ahead[0], ahead[1], ahead[2], ahead[3]
+        "metal rt: order: {} segments with structures handed to the queue; top levels built ahead of a bottom level's build {} ({} such bottom levels); structures traced or copied from ahead of their own build {}; top levels refitted ahead of their first build {}",
+        ahead[0], ahead[1], ahead[2], ahead[3], ahead[4]
     );
     let s3: [u64; 7] = std::array::from_fn(|i| STAGE3[i].load(Ordering::Relaxed));
     if s3.iter().any(|&n| n != 0) || refit_on() || copy_on() {
@@ -2305,6 +2620,13 @@ pub(crate) fn tick() {
             "metal rt: stage 3: refits {}, updates built in full where no refit could be {}; copies as structures of their own {}, of them compacted {} \
              ({:.1} MiB saved), compacting copies cloned for want of the size {}; top levels' copies shared {}",
             s3[0], s3[1], s3[2], s3[3], s3[5] as f64 / f64::from(1u32 << 20), s3[4], s3[6]
+        );
+    }
+    if top_refits() > 0 {
+        let t: [u64; 5] = std::array::from_fn(|i| TOP_REFITS[i].load(Ordering::Relaxed));
+        tracing::info!(
+            "metal rt: top levels refitted {}; built in full as new or with other room {}, for too much new {}, as due {} (after {}); new instances in all refits {}",
+            t[0], t[1], t[2], t[3], top_refits(), t[4]
         );
     }
     if let Some(p) = pool() {

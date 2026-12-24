@@ -519,6 +519,119 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
 }
 
 #[cfg(winmac_dxc_metal)]
+const DRAW_DROP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-drop.dxil"));
+
+/// draw-test.hlsl's drop in a pipeline with these targets; `None`: no converter here.
+#[cfg(winmac_dxc_metal)]
+fn drop_pipeline(m: &Metal, name: &str, targets: &RenderTargets) -> Option<u64> {
+    use winmac_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_DROP, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), targets, &[]) {
+        Ok(p) => Some(p.handle),
+        Err(e) if e.contains("WINMAC_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            None
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+}
+
+/// `WINMAC_RAIN_LAYER`: drops drawn with their own programs into the layer, over a picture twice its size: `picture * let
+/// through + light`, the second of two drops over the first, nothing of one that is not at the depth the title drew for
+/// it, and the jitter taken out; into a float picture and one of RGB9E5 packed in R32Uint alike.
+#[cfg(winmac_dxc_metal)]
+#[test]
+fn the_rain_layer_goes_over_the_upscaled_picture() {
+    let name = "the_rain_layer_goes_over_the_upscaled_picture";
+    let Some(m) = bridge(name) else { return };
+    use crate::metal::rain_layer;
+    let mut titles = RenderTargets { samples: 1, topology: 3, depth: format::mtl::DEPTH32_FLOAT, ..Default::default() };
+    titles.colors[0] = 115;
+    titles.blend[0] = 0x7888_43c3; // as the title draws them
+    let targets = rain_layer::targets(&titles).expect("the title's own blending");
+    assert!(rain_layer::targets(&RenderTargets { blend: [blend_word(true, [1, 5, 0], [1, 5, 0], 15), 0, 0, 0, 0, 0, 0, 0], ..titles }).is_none());
+    let Some(pipeline) = drop_pipeline(m, name, &targets) else { return };
+    let equal = m.depth_state(crate::metal::DepthArgs { compare: 2, ..Default::default() }).expect("depth state");
+    let make = |format, size, usage, storage| {
+        m.texture(TextureArgs { kind: 2, format, width: size, height: size, usage, storage, ..Default::default() }).expect("texture").handle
+    };
+    let at = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: 64, height: 64, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth");
+    let (depth, seen, layer) = (at.handle, at.resource_id, make(rain_layer::FORMAT, 64, 1 | 4, 2));
+    // Three float pictures (R32G32B32A32) and one packed, each 0.5 all over.
+    let float = || make(125, 128, 1 | 2, 0);
+    let pictures = [float(), float(), make(53, 128, 1 | 2, 0), float()];
+    let half: Vec<u8> = [0.5f32, 0.5, 0.5, 1.0].iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<_>>().repeat(128 * 128);
+    let packed: Vec<u8> = (256u32 | 256 << 9 | 256 << 18 | 15 << 27).to_le_bytes().repeat(128 * 128);
+    for (t, mut bytes, row) in [(pictures[0], half.clone(), 2048), (pictures[1], half.clone(), 2048), (pictures[2], packed, 512), (pictures[3], half, 2048)] {
+        m.texture_region(t, true, (128, 128), bytes.as_mut_ptr(), row);
+    }
+    let light = [0.25f32, 0.5, 0.75];
+    let arguments: Vec<u8> = light.iter().chain(&[0.0]).flat_map(|c| c.to_le_bytes()).collect();
+    let mut s = Stream::default();
+    let on = |texture| stream::Attachment { texture, load: 1, ..Default::default() };
+    s.pass(&[(on(layer), [0.0, 0.0, 0.0, 1.0])], Some((on(depth), 0.5)), None, (64, 64), 1, 1);
+    s.render_pipeline(pipeline, equal);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    // One drop in every pixel, a second in the lower half; then one everywhere that is behind something.
+    for (from, z) in [(0, 0.5), (32, 0.5), (0, 0.25)] {
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, z, 1.0]]);
+        s.scissors(&[[0, from, 64, 64 - from]]);
+        s.draw(3, 0, 3, 1, 0);
+    }
+    s.end_pass();
+    // The second picture was upscaled with a jitter of one of the drops' stripes. In the fourth the drops, at a depth of 0.5,
+    // are 15 m away, and grow faint toward 20.
+    for (t, jitter, edge) in [(pictures[0], [0.0; 2], 0.0), (pictures[1], [16.0, 0.0], 0.0), (pictures[2], [0.0; 2], 0.0), (pictures[3], [0.0; 2], 20.0)] {
+        let u = rain_layer::Upscale { input: [64, 64], output: [128, 128], jitter, depth_resource_id: seen, near: 7.5 };
+        rain_layer::resolve(&mut s, layer, t, &u, edge, [1.0; 2]);
+    }
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let through = [0.95f32, 0.98, 1.0, 0.2];
+    let read = |t, bytes: usize| {
+        let mut b = vec![0u8; 128 * 128 * bytes];
+        m.texture_region(t, false, (128, 128), b.as_mut_ptr(), 128 * bytes);
+        b
+    };
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    for (i, t) in pictures.into_iter().enumerate() {
+        let b = read(t, if i == 2 { 4 } else { 16 });
+        for (y, two) in [(32usize, false), (96, true)] {
+            for stripe in 0..4 - usize::from(i == 1) {
+                let a = through[stripe + usize::from(i == 1)];
+                let at = y * 128 + stripe * 32 + 16;
+                let x = ((15.0f32 - 10.0) / 9.4).clamp(0.0, 1.0);
+                let w = if i == 3 { 1.0 - x * x * (3.0 - 2.0 * x) } else { 1.0 };
+                for (k, l) in light.into_iter().enumerate() {
+                    let want = if two { 0.5 * a * a + l * (1.0 + a) } else { 0.5 * a + l };
+                    let want = 0.5 + (want - 0.5) * w;
+                    let got = if i == 2 {
+                        let v = word(&b, at * 4);
+                        (v >> (9 * k) & 511) as f32 * ((v >> 27) as f32 - 24.0).exp2()
+                    } else {
+                        f32::from_bits(word(&b, at * 16 + 4 * k))
+                    };
+                    assert!((got - want).abs() < 0.004, "picture {i}, row {y}, stripe {stripe}, part {k}: {got}, not {want}");
+                }
+            }
+        }
+    }
+    for h in [layer, depth, pipeline, equal].into_iter().chain(pictures) {
+        m.release(h);
+    }
+}
+
+#[cfg(winmac_dxc_metal)]
 const DRAW_INPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-input.dxil"));
 
 /// An input layout through Metal's vertex fetch: vs_input reads POSITION
@@ -3212,6 +3325,131 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     m.release(counts.handle);
 }
 
+/// `WINMAC_METAL_RT_TOP_REFIT`: a top level built again where it stands is a refit while its entries keep their places, and
+/// then the rays hit what they hit in one built in full for the same entries: after all of them moved a little, after a few went,
+/// came or were given another place, bottom level, ID or mask. Entries that moved too far, or a refit too many in a row, make a full build.
+#[test]
+fn a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them() {
+    let name = "a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them";
+    let Some(m) = bridge(name) else { return };
+    // With the arrays in each build's own buffer, and in buffers that stay with the object (`WINMAC_METAL_RT_ORDERED`).
+    for bits in [16, 16 | 32] {
+        refits_against_builds(m, bits);
+    }
+}
+
+fn refits_against_builds(m: &Metal, bits: u64) {
+    use crate::rt::{Described, Geometry, Job};
+    rt::switches_for_test(bits);
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    let (square, triangle) = (0x1000usize, 0x2000usize);
+    for (at, corners) in [(square, &[[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]][..]), (triangle, &[[0.0, 0.0, 0.0], [0.7, 0.0, 0.0], [0.0, 0.7, 0.0]][..])] {
+        for (k, c) in corners.iter().flatten().enumerate() {
+            memory.words()[at / 4 + k] = c.to_bits();
+        }
+    }
+    let bottom = |dest: u64, at: usize, vertices: u32| Job {
+        dest,
+        top: false,
+        flags: 0,
+        count: 1,
+        geometries: vec![Geometry {
+            described: Described { flags: 1, index_format: 0, vertex_format: 6, transform: 0, indices: 0, vertices, ib: 0, vb: base + at as u64, stride: 12, swap: false },
+            vertex_len: 12 * u64::from(vertices),
+            index_len: 0,
+            transform: None,
+        }],
+        instances: Vec::new(),
+    };
+    let (squares, triangles, top) = (base + 0xD_0000, base + 0xD_1000, base + 0xD_2000);
+    let entry = |x: f32, y: f32, z: f32, id: u32, names: u64| {
+        let mut d = [0u32; 16];
+        for (k, f) in [0.8f32, 0.0, 0.0, x, 0.0, 0.8, 0.0, y, 0.0, 0.0, 1.0, z].iter().enumerate() {
+            d[k] = f.to_bits();
+        }
+        d[12] = id | 0xFF << 24;
+        d[14] = names as u32;
+        d[15] = (names >> 32) as u32;
+        d
+    };
+    let level = |dest: u64, entries: &[[u32; 16]]| Job { dest, top: true, flags: 8, count: entries.len() as u32, geometries: Vec::new(), instances: entries.to_vec() };
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    let (_, _pins) = memory::collecting(|| {
+        let mut s = Stream::default();
+        let mut kept = rt::record_jobs(m, &mut s, vec![bottom(squares, square, 6), bottom(triangles, triangle, 3)], false);
+        // The hits of 256x256 rays straight down over 16 x 16, and the sum of the IDs they hit.
+        let mut trace = |s: &mut Stream, of: u64| -> [u32; 2] {
+            // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+            unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+            s.rt_view(rt::structure(of).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [8.0, 8.0, 8.0, 100.0, -1.0, 2.0]);
+            let serial = m.submit(s).expect("submit");
+            assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            *s = Stream::default();
+            // SAFETY: as above; the GPU is done.
+            unsafe { [(counts.cpu as *const u32).read_volatile(), (counts.cpu as *const u32).add(1).read_volatile()] }
+        };
+        let mut entries: Vec<_> = (0..200u32).map(|i| entry((i % 16) as f32, (i / 16) as f32, (i % 7) as f32, i + 1, if i % 3 == 0 { triangles } else { squares })).collect();
+        let mut fresh = base + 0xE_0000;
+        let mut step = |what: &str, entries: &[[u32; 16]], refit: bool, s: &mut Stream, kept: &mut Vec<rt::Kept>| {
+            let before = rt::top_refit_counts();
+            kept.extend(rt::record_jobs(m, s, vec![level(top, entries)], false));
+            let after = rt::top_refit_counts();
+            assert_eq!((after[0] - before[0], after[1] + after[2] + after[3] - before[1] - before[2] - before[3]), (u64::from(refit), u64::from(!refit)), "{what}: a refit or a full build");
+            let got = trace(s, top);
+            fresh += 0x1000;
+            kept.extend(rt::record_jobs(m, s, vec![level(fresh, entries)], false));
+            assert_eq!(got, trace(s, fresh), "{what}: hits and IDs, against one built for these entries");
+            let (room, side) = rt::top_room_for_test(top);
+            assert!(room >= entries.len() && side.is_none_or(|s| s >= room), "{what}: {room} places, arrays for {side:?}");
+            assert!(got[0] > 5000, "{what}: {} hits", got[0]);
+            got
+        };
+        // One of all zeros, as the title has some: an object that comes to it later is hit all the same.
+        let real = std::mem::replace(&mut entries[60], { let mut d = [0u32; 16]; (d[12], d[14], d[15]) = (61 | 0xFF << 24, squares as u32, (squares >> 32) as u32); d });
+        let first = step("the first build", &entries, false, &mut s, &mut kept);
+        entries[60] = real;
+        for (i, e) in entries.iter_mut().enumerate() {
+            e[3] = (f32::from_bits(e[3]) + 0.1 * (i % 5) as f32).to_bits();
+        }
+        let moved = step("all moved a little", &entries, true, &mut s, &mut kept);
+        assert_ne!(first, moved);
+        entries.truncate(199);
+        step("one went", &entries, true, &mut s, &mut kept);
+        // The camera moves: everything by the same; and the title's order is another.
+        for e in entries.iter_mut() {
+            (e[3], e[7]) = ((f32::from_bits(e[3]) + 0.7).to_bits(), (f32::from_bits(e[7]) + 0.9).to_bits());
+        }
+        entries.reverse();
+        entries.swap(3, 150);
+        step("the camera moved, in another order", &entries, true, &mut s, &mut kept);
+        entries.push(entry(2.3, 14.5, 3.0, 500, squares));
+        entries[20] = entry(9.5, 13.2, 9.0, 700, triangles);
+        entries[40][12] &= 0x00FF_FFFF;
+        entries[41][12] = 900 | 0xFF << 24;
+        step("one came, one elsewhere with another bottom level, one masked out, one with another ID", &entries, true, &mut s, &mut kept);
+        step("due after four refits", &entries, false, &mut s, &mut kept);
+        for e in entries.iter_mut().take(40) {
+            e[7] = (f32::from_bits(e[7]) + 9.0).to_bits();
+        }
+        step("forty moved nine metres", &entries, false, &mut s, &mut kept);
+        entries.extend((0..90u32).map(|i| entry((i % 16) as f32 + 0.2, (i / 16) as f32 + 0.4, 20.0, 1000 + i, squares)));
+        step("more than there is room for", &entries, false, &mut s, &mut kept);
+        let many = entries.clone();
+        entries.truncate(150);
+        step("half of them went: another room", &entries, false, &mut s, &mut kept);
+        entries.extend_from_slice(&many[150..]);
+        entries.extend_from_within(..60);
+        step("and more than ever came back: past the room of the arrays that stood", &entries, false, &mut s, &mut kept);
+        kept
+    });
+    rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
 /// replace-rt-test.hlsl: a program that traces as one of the tracing replacements does.
 #[cfg(winmac_dxc_metal)]
 const REPLACE_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-replace-rt.dxil"));
@@ -3293,11 +3531,17 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
             d[15] = (bottom >> 32) as u32;
             d
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // The same behind 300 that name nothing, in places of their own (`WINMAC_METAL_RT_TOP_REFIT`).
+    let placed_top = base + 0xE_3000;
+    let behind: Vec<[u32; 16]> = std::iter::repeat_n([0; 16], 300).chain(instances.iter().copied()).collect();
     let mut s = Stream::default();
     let (kept, _pins) = memory::collecting(|| {
         let mut kept = rt::record_jobs(m, &mut s, vec![Job { dest: bottom, top: false, flags: 0, count: 3, geometries, instances: Vec::new() }], false);
         kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: top, top: true, flags: 0, count: 3, geometries: Vec::new(), instances }], false));
+        rt::switches_for_test(16);
+        kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: placed_top, top: true, flags: 0, count: 303, geometries: Vec::new(), instances: behind }], false));
+        rt::switches_for_test(0);
         kept
     });
     let twin = crate::descriptor::metal::MetalHeap::new(false, 1 << 12).expect("a view heap's twin");
@@ -3309,7 +3553,7 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     let (pool, _counts) = rt::positions_views().expect("the pool's address");
     let group_base = crate::shader_replace::host_word(crate::shader_replace::USER_GROUP_BASE).expect("the replacements' word");
     let mut run = |title: Option<u64>, built: bool| -> Vec<[u32; 12]> {
-        let (header, array, held) = rt::traced(title, 0).expect("a header for the slot");
+        let (header, array, held) = rt::traced(title, 0, false).expect("a header for the slot");
         assert_eq!(held.is_some(), built, "the list keeps a built top level, and nothing for the empty one");
         let arguments = replacement_arguments_with(&layout, &[(4, TABLE as u32 * 32), (5, group_base)], &[(false, u32::from(crate::shader_replace::SLOT_RTAS), header), (true, 248, array), (true, 254, pool)]);
         memory.bytes()[OUT..OUT + 16384].fill(0xEE);
@@ -3353,6 +3597,18 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     }
     assert!(hits > 30, "the scene: {hits} hits");
     println!("{name}: {hits} of 256 rays hit, IDs and contributions as placed; front faces as D3D12 has them");
+    // The converter gives all 32 bits of both: the title's index is in their top bytes.
+    for (g, p) in got.iter().zip(run(Some(placed_top), true)) {
+        let mut want = *g;
+        if g[0] != 0 {
+            let index = 300 + g[6];
+            want[1] |= (index >> 8) << 24;
+            want[2] |= (index & 0xFF) << 24;
+            // (The hardware's index is the place: the 300 no ray can meet have none.)
+            assert_eq!((p[1] >> 16 & 0xFF00) | p[2] >> 24, index, "as a ray program reads it back");
+        }
+        assert_eq!(p, want, "the same hits, with the index in the ID and the contribution");
+    }
     for (title, what) in [(None, "no view"), (Some(nothing), "an address nothing is built at"), (Some(bottom), "a bottom level's address")] {
         assert!(run(title, false).iter().all(|g| *g == [0; 12]), "{what}: the empty top level, no ray hits");
     }

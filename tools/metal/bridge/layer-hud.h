@@ -1,5 +1,6 @@
-// The Metal layer on a window (make_layer) and the FPS overlay's numbers (fill_fps_hud), moved unchanged
-// out of tools/macos/metal-bridge.sh to keep that file under the repository's 512 KiB limit.
+// The Metal layer on a window (make_layer), the FPS overlay's numbers (fill_fps_hud) and the present pipelines
+// (make_present_pipeline), moved out of tools/macos/metal-bridge.sh to keep that file under the repository's
+// 512 KiB limit.
 // Included once, at the same place, inside the bridge source.
 
 #include <notify.h>
@@ -33,6 +34,8 @@ static NTSTATUS make_layer(void *p)
                 SAY(a->err, view ? "no Metal layer on the window's view" : "the window has no view yet");
                 return 0;
             }
+            // `WINMAC_HDR`: asked here, as hdr_headroom goes to the main thread itself.
+            int hdr = hdr_on();
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
                 // The title writes sRGB-encoded colour. A layer with no colour space (the default, and Wine's
@@ -44,6 +47,8 @@ static NTSTATUS make_layer(void *p)
                     layer.colorspace = srgb;
                     CGColorSpaceRelease(srgb);
                 }
+                // HDR10 output (hdr.h) replaces both: BGR10A2, BT.2020 PQ, EDR.
+                if (hdr) hdr_tag_layer(layer);
                 // `WINMAC_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
@@ -82,10 +87,15 @@ struct fps_hud_uniform {
     float bar_frac, bar_w;
     uint8_t chars[128];
 };
-static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline, fg_guard_split_pipeline, fg_edge_split_pipeline;
+static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline, fg_guard_split_pipeline, fg_edge_split_pipeline, fg_moved_pipeline, fg_moved_split_pipeline;
+// `out_colour()`: what an SDR colour is on the layer; the colour itself unless hdr.h's OUT_COLOUR_SOURCE comes
+// first (`WINMAC_HDR`), so SDR output compiles to the same shaders as before.
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
+    "#ifndef WINMAC_OUT_COLOUR\n"
+    "#define out_colour(c) (c)\n"
+    "#endif\n"
     "struct V { float4 position [[position]]; float2 uv; };\n"
     "vertex V present_vertex(uint id [[vertex_id]]) {\n"
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
@@ -94,11 +104,11 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return float4(plane.read(at).rgb, 1);\n"
+    "    return float4(out_colour(plane.read(at).rgb), 1);\n"
     "}\n"
     "fragment float4 present_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
-    "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "    return float4(out_colour(plane.sample(s, v.uv).rgb), 1);\n"
     "}\n"
     "inline float3 guard_color(float3 m, float3 a, float3 b) {\n"
     "    float3 center = (a + b) * 0.5f;\n"
@@ -107,9 +117,8 @@ static NSString *const PRESENT_SOURCE = @
     "    float error = dot(m - center, luma);\n"
     "    float agree = 1.0f - smoothstep(0.065f, 0.21f, change);\n"
     "    float reject = smoothstep(0.008f, 0.038f, abs(error) - 0.6f * change);\n"
-    "    // Only near-clipped bright highlights (e.g. lamps/sparks) bypass rejection;\n"
-    "    // bright vehicle plates/trim (0.81-0.93 luma) stay eligible for ghost cleanup.\n"
-    "    float highlight = smoothstep(0.93f, 0.99f, dot(m, luma)) * smoothstep(0.02f, 0.08f, error);\n"
+    "    // A bright marking can cross this pixel entirely between real frames.\n"
+    "    float highlight = smoothstep(0.81f, 0.94f, dot(m, luma)) * smoothstep(0.02f, 0.08f, error);\n"
     "    return mix(m, center, agree * reject * (1.0f - highlight));\n"
     "}\n"
     "inline bool is_ui_pixel(texture2d<float> ui, texture2d<float> curr, float2 uv, bool expand) {\n"
@@ -213,10 +222,76 @@ static NSString *const PRESENT_SOURCE = @
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    return float4(edge_guard_color(guard_color(m, a, b), b, v.uv, prev, curr, motion, depth, params), 1);\n"
     "}\n"
+    "// How well motion `v` (render pixels, from the current picture back to the one before) explains the made colour: both\n"
+    "// ends show one colour, and the made pixel has it. Measured against `off`, what mending would change, so dim light counts.\n"
+    "inline float moved_by(float3 m, float off, float2 v, float2 uv, float2 size, float2 out, texture2d<float> prev, texture2d<float> curr) {\n"
+    "    if (!all(isfinite(v))) return 0;\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "    float2 half_way = 0.5f * v / size;\n"
+    "    float gone = smoothstep(1.0f, 3.0f, length(half_way * out));\n"
+    "    if (gone <= 0) return 0;\n"
+    "    float3 now = curr.sample(s, uv - half_way).rgb, old = prev.sample(s, uv + half_way).rgb;\n"
+    "    float3 same = abs(now - old), a = abs(m - now), b = abs(m - old);\n"
+    "    float differ = max(max(same.r, same.g), same.b), near = min(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));\n"
+    "    return gone * (1.0f - smoothstep(0.35f, 0.8f, differ / off)) * (1.0f - smoothstep(0.35f, 0.8f, near / off));\n"
+    "}\n"
+    "inline float2 motion_at(texture2d<float, access::read> motion, float2 p, float2 size, float4 params) {\n"
+    "    return motion.read(uint2(clamp(p * size, float2(0), size - 1.0f))).xy * params.xy;\n"
+    "}\n"
+    "// guard_color by the strongest channel, not by luma, where red counts a fifth: the light of a car's tail lamps on the\n"
+    "// road moves with the car while its motion says road, so the made picture tears it. Where both rendered pictures agree\n"
+    "// that colour is put back, unless something that moved explains the made one (a lamp or a window passing).\n"
+    "inline float3 moved_guard_color(float3 m, float3 a, float3 b, float2 uv, texture2d<float> prev, texture2d<float> curr,\n"
+    "    texture2d<float, access::read> motion, float4 params) {\n"
+    "    float3 center = (a + b) * 0.5f, luma = float3(0.2126f, 0.7152f, 0.0722f);\n"
+    "    float3 d = abs(a - b), e = abs(m - center);\n"
+    "    float change = max(max(d.r, d.g), d.b), off = max(max(e.r, e.g), e.b);\n"
+    "    float reject = max(smoothstep(0.008f, 0.038f, abs(dot(m - center, luma)) - 0.6f * dot(d, luma)),\n"
+    "                       smoothstep(0.02f, 0.06f, off - 0.6f * change));\n"
+    "    float weight = (1.0f - smoothstep(0.08f, 0.26f, change)) * reject;\n"
+    "    if (weight <= 0.004f) return m;\n"
+    "    off = max(off, 0.012f);\n"
+    "    float2 size = float2(motion.get_width(), motion.get_height()), out = float2(curr.get_width(), curr.get_height());\n"
+    "    float2 v = motion_at(motion, uv, size, params);\n"
+    "    float trust = moved_by(m, off, v, uv, size, out, prev, curr);\n"
+    "    if (trust < 0.99f && all(isfinite(v))) trust = max(trust, moved_by(m, off, motion_at(motion, uv - 0.5f * v / size, size, params), uv, size, out, prev, curr));\n"
+    "    constexpr float2 taps[] = { float2(12, 0), float2(-12, 0), float2(0, 12), float2(0, -12),\n"
+    "                                float2(32, 0), float2(-32, 0), float2(0, 32), float2(0, -32) };\n"
+    "    for (uint i = 0; i < 8 && trust < 0.99f; ++i)\n"
+    "        trust = max(trust, moved_by(m, off, motion_at(motion, uv + taps[i] / out, size, params), uv, size, out, prev, curr));\n"
+    "    return mix(m, center, weight * (1.0f - trust));\n"
+    "}\n"
+    "fragment float4 fg_moved_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float, access::read> motion [[texture(3)]], texture2d<float, access::read> depth [[texture(4)]],\n"
+    "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    float3 c = moved_guard_color(m, a, b, v.uv, prev, curr, motion, params);\n"
+    "    return float4(params.w > 0 ? edge_guard_color(c, b, v.uv, prev, curr, motion, depth, params) : c, 1);\n"
+    "}\n"
+    "fragment float4 fg_moved_split_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float, access::read> motion [[texture(3)]], texture2d<float, access::read> depth [[texture(4)]],\n"
+    "    texture2d<float> ui [[texture(5)]], constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
+    "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    float3 c = moved_guard_color(m, a, b, v.uv, prev, curr, motion, params);\n"
+    "    return float4(params.w > 0 ? edge_guard_color(c, b, v.uv, prev, curr, motion, depth, params) : c, 1);\n"
+    "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return plane.read(at);\n"
+    "    float4 c = plane.read(at);\n"
+    "    return float4(out_colour(c.rgb), c.a);\n"
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
@@ -318,33 +393,34 @@ static NSString *const PRESENT_SOURCE = @
     "    if (hud_cell(gp, h, row, ci, ry, raw)) {\n"
     // Frame generation's chip: dark glyphs on a bright cyan cell, a pixel taller than the glyphs each way.
     "        if ((raw & 0x40u) != 0u && ry <= 7) {\n"
-    "            return hud_lit(gp, ry, raw) ? float4(0.02, 0.05, 0.08, edge_a) : float4(0.25, 0.86, 1.00, 0.97 * edge_a);\n"
+    "            return hud_lit(gp, ry, raw) ? float4(out_colour(float3(0.02, 0.05, 0.08)), edge_a)\n"
+    "                                        : float4(out_colour(float3(0.25, 0.86, 1.00)), 0.97 * edge_a);\n"
     "        }\n"
     "        if (hud_lit(gp, ry, raw)) {\n"
     "            bool dim = (raw & 0x80u) != 0u;\n"
     "            float3 fg = (row == 0u && ci < h.fps_chars) ? h.color.rgb\n"
     "                      : (row >= 2u) ? float3(1.00, 0.80, 0.30) : float3(0.93, 0.95, 0.98);\n"
     "            if (dim) fg = (row >= 2u) ? float3(0.72, 0.62, 0.42) : float3(0.52, 0.57, 0.65);\n"
-    "            return float4(fg, 0.98 * edge_a);\n"
+    "            return float4(out_colour(fg), 0.98 * edge_a);\n"
     "        }\n"
     "    }\n"
     // The pipeline queue's progress: a thin bar under the last row.
     "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
     "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
-    "        return full ? float4(1.00, 0.80, 0.30, 0.95 * edge_a) : float4(1.0, 1.0, 1.0, 0.14 * edge_a);\n"
+    "        return full ? float4(out_colour(float3(1.00, 0.80, 0.30)), 0.95 * edge_a) : float4(out_colour(float3(1.0)), 0.14 * edge_a);\n"
     "    }\n"
     "    int2 sp = gp - int2(1, 1);\n"
     "    uint srow = 0, sci = 0; int sry = 0; uchar sraw = 0;\n"
     "    if (hud_cell(sp, h, srow, sci, sry, sraw) && (sraw & 0x40u) == 0u && hud_lit(sp, sry, sraw)) {\n"
     "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
     "    }\n"
-    "    return bg;\n"
+    "    return float4(out_colour(bg.rgb), bg.a);\n"
     "}\n"
     // A panel of the layer's own (entry 18): its texels as they are, one to a pixel of the drawable.
     "fragment float4 panel_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
-    "    return float4(plane.read(at).rgb, 1);\n"
+    "    return float4(out_colour(plane.read(at).rgb), 1);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
@@ -663,4 +739,100 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     } else {
         hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
     }
+}
+
+// `WINMAC_HDR` (hdr.h): with HDR10 output the present pipelines are BGR10A2, and present_fragment and
+// present_linear_fragment come twice: converting an SDR picture to PQ, or showing the title's HDR10 plane as it is.
+// hdr_pick_present puts the pair for this present's picture in present_pipeline and present_linear_pipeline.
+static id<MTLRenderPipelineState> hdr_present_sdr[2], hdr_present_pq[2];
+static id<MTLRenderPipelineState> hdr_pick_present(int pq)
+{
+    if (hdr_present_pq[0]) {
+        present_pipeline = pq ? hdr_present_pq[0] : hdr_present_sdr[0];
+        present_linear_pipeline = pq ? hdr_present_pq[1] : hdr_present_sdr[1];
+    }
+    return present_pipeline;
+}
+
+// `pq`: the picture is the title's HDR10 plane (present_args.pq); nothing changes for SDR output.
+static id<MTLRenderPipelineState> make_present_pipeline(int pq)
+{
+    if (present_pipeline) return hdr_pick_present(pq);
+    NSError *e = nil;
+    int hdr = hdr_on();
+    id<MTLLibrary> library = hdr ? hdr_library(PRESENT_SOURCE, 1, &e)
+                                 : [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    if (!library) {
+        fprintf(stderr, "winmac_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
+    d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
+    d.colorAttachments[0].pixelFormat = hdr_present_format();
+    present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
+    present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    if (hdr) {
+        // The same two compiled without the conversion, for the HDR10 plane; the vertex program is the same.
+        hdr_present_sdr[0] = present_pipeline;
+        hdr_present_sdr[1] = present_linear_pipeline;
+        id<MTLLibrary> as_is = hdr_library(PRESENT_SOURCE, 0, &e);
+        d.fragmentFunction = [as_is newFunctionWithName:@"present_fragment"];
+        hdr_present_pq[0] = d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+        d.fragmentFunction = [as_is newFunctionWithName:@"present_linear_fragment"];
+        hdr_present_pq[1] = d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+        if (!present_pipeline || !present_linear_pipeline || !hdr_present_pq[0] || !hdr_present_pq[1]) {
+            fprintf(stderr, "winmac_metal: WINMAC_HDR: HDR10 present pipelines failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+            hdr_present_pq[0] = nil;
+        }
+    }
+    // Reject inconsistent intermediate colors in the existing presentation
+    // pass, before drawing the HUD. Only the guard reads both rendered frames.
+    const char *guard = getenv("WINMAC_METALFX_FG_GUARD");
+    // Their thresholds are for SDR colours; frames made by interpolation are shown unguarded with HDR10 output.
+    BOOL old_guard = guard && !strcmp(guard, "old"); // the guard before 22 Dec 2026: by luma, whatever moved
+    if (guard && (!strcmp(guard, "1") || old_guard) && hdr)
+        fprintf(stderr, "winmac_metal: WINMAC_HDR: FG colour and motion edge guards are off with HDR10 output\n");
+    else if (guard && (!strcmp(guard, "1") || old_guard)) {
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
+        fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_split_fragment"];
+        fg_guard_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        const char *edge = getenv("WINMAC_METALFX_FG_EDGE");
+        if (edge && !strcmp(edge, "1")) {
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_fragment"];
+            fg_edge_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_split_fragment"];
+            fg_edge_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            fprintf(stderr, "winmac_metal: FG motion edge guard %s\n",
+                    fg_edge_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+        }
+        if (!old_guard) {
+            d.fragmentFunction = [library newFunctionWithName:@"fg_moved_fragment"];
+            fg_moved_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            d.fragmentFunction = [library newFunctionWithName:@"fg_moved_split_fragment"];
+            fg_moved_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            if (!fg_moved_pipeline || !fg_moved_split_pipeline) fprintf(stderr, "winmac_metal: FG motion-aware guard: %s\n", e.localizedDescription.UTF8String ?: "unavailable");
+        }
+        fprintf(stderr, "winmac_metal: FG color guard %s\n",
+                fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+    }
+    // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
+    d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
+    d.colorAttachments[0].blendingEnabled = YES;
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+    d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Live FPS HUD overlay (drawn on top of game & UI overlay).
+    d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
+    d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
+    fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // The layer's own panels (entry 18): the counter's rectangle, a texture's texels in it.
+    d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
+    d.colorAttachments[0].blendingEnabled = NO;
+    panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    return hdr_pick_present(pq);
 }

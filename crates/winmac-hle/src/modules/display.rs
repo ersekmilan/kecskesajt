@@ -59,11 +59,20 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+/// 1: enabled, with the screen's luminance written to the title's
+/// `XDisplayHdrModeInfo` (least, most, and most over the whole screen, in
+/// nits), when `WINMAC_HDR=1` and a screen has EDR headroom on native Metal
+/// (`winmac_gpu::hdr`); the title then renders its scene in HDR10 itself.
+/// 2: disabled, so the title renders SDR, as without the switch.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    if let Some(nits) = winmac_gpu::hdr::display_info() {
+        if !info.is_null() {
+            // SAFETY: the title's out struct of three floats (`XDisplayHdrModeInfo`).
+            unsafe { info.cast::<[f32; 3]>().write_unaligned(nits) };
+        }
+        tracing::info!(preference, ?nits, "HDR mode: enabled (HDR10), told the title these nits");
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
 }

@@ -757,6 +757,53 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
     }
 }
 
+/// mac (`WINMAC_HDR`): the colour space (`DXGI_COLOR_SPACE_TYPE`) of each
+/// presented plane. A plane's parameters take 72 bytes, the colour space at
+/// +40; planes after the first carry the first plane's frame token. Every
+/// read is checked.
+#[cfg(windows)]
+fn plane_colour_spaces(planes: u32, plane: *const Plane) -> Vec<u32> {
+    let read_u64 = |at: usize| {
+        let mut b = [0u8; 8];
+        crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
+    };
+    let base = plane as usize;
+    if base == 0 {
+        return Vec::new();
+    }
+    let token = read_u64(base);
+    (0..planes.min(4) as usize)
+        .map(|k| base + 72 * k)
+        .take_while(|&at| token.is_some() && read_u64(at) == token)
+        .map_while(|at| read_u64(at + 40).map(|v| v as u32))
+        .collect()
+}
+
+/// mac (`WINMAC_HDR`): the plane holding the title's HDR10 scene, when HDR
+/// output is on and a plane is in colour space 12. Said once when found; a
+/// warning once if the title was told HDR is on but 600 frames passed without
+/// such a plane (the picture then stays SDR on the HDR10 layer).
+#[cfg(windows)]
+fn hdr_scene_plane(frame: u64, planes: u32, plane: *const Plane, found: usize) -> Option<usize> {
+    crate::hdr::display_info()?;
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    let spaces = plane_colour_spaces(planes, plane);
+    let scene = crate::hdr::scene_plane(&spaces).filter(|&k| k < found);
+    if let Some(k) = scene {
+        if !FOUND.swap(true, Ordering::Relaxed) {
+            tracing::info!(frame, plane = k, planes, "WINMAC_HDR: scene plane with colour space 12 (HDR10, BT.2020 PQ) found; shown as PQ");
+        }
+    } else if frame == 600 && !FOUND.load(Ordering::Relaxed) {
+        tracing::warn!(
+            frame,
+            planes,
+            colour_spaces = ?spaces,
+            "WINMAC_HDR: the title was told HDR is on, but no presented plane is in colour space 12 (HDR10); its SDR picture is shown converted to PQ"
+        );
+    }
+    scene
+}
+
 /// The plane whose first resource is shown: `WINMAC_PRESENT_PLANE=<n>`
 /// (counted from 0) when that plane was found, else the plane whose first
 /// resource has the most pixels (on Series S plane 0 is a 1920x1080
@@ -896,8 +943,11 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     let found = plane_resources(planes, plane_parameters);
+    // mac (`WINMAC_HDR`): with HDR output on, the HDR10 scene plane is shown, wherever it is.
     #[cfg(windows)]
-    let shown = shown_plane(&found);
+    let hdr_scene = hdr_scene_plane(frame, planes, plane_parameters, found.len());
+    #[cfg(windows)]
+    let shown = hdr_scene.unwrap_or_else(|| shown_plane(&found));
     #[cfg(windows)]
     log_planes(frame, planes, &found, shown);
     #[cfg(windows)]
@@ -913,7 +963,7 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
-        crate::metal::queue::present(frame, size, texture, overlay);
+        crate::metal::queue::present(frame, size, texture, hdr_scene.is_some(), overlay);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if present_target(frame) {
@@ -1323,5 +1373,24 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    /// `WINMAC_HDR`: each plane's colour space at +40 of its 72 bytes; a
+    /// plane with another frame token ends the list.
+    #[cfg(windows)]
+    #[test]
+    fn hdr_plane_colour_spaces_are_read_per_72_byte_plane() {
+        let mut planes = [0u64; 9 * 3];
+        for (k, space) in [(0usize, 0u64), (1, 12)] {
+            planes[9 * k] = 0x77;
+            planes[9 * k + 5] = space;
+        }
+        planes[18] = 0x78;
+        planes[23] = 12;
+        let at = planes.as_ptr().cast::<Plane>();
+        assert_eq!(plane_colour_spaces(2, at), [0, 12]);
+        assert_eq!(plane_colour_spaces(3, at), [0, 12]);
+        assert_eq!(crate::hdr::scene_plane(&plane_colour_spaces(2, at)), Some(1));
+        assert!(plane_colour_spaces(2, std::ptr::null()).is_empty());
     }
 }

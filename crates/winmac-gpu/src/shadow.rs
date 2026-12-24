@@ -2719,6 +2719,12 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     }
 }
 
+// Use the high byte of the product. With the low byte, every 256-byte-aligned
+// root view queried with len = 1 would compete for the same cache entry.
+fn holding_slot(address: u64, len: u64) -> usize {
+    ((address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) ^ len.max(1)) as usize & 255
+}
+
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
 pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len.max(1))?;
@@ -2729,7 +2735,7 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
         static HOLD_CACHE: std::cell::RefCell<(u64, [(u64, u64, u64, u64); 256])> =
             const { std::cell::RefCell::new((0, [(0, 0, 0, 0); 256])) };
     }
-    let slot = (address.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ end) as usize & 255;
+    let slot = holding_slot(address, len);
     let cached = HOLD_CACHE.with(|c| {
         let mut g = c.borrow_mut();
         if g.0 != epoch {
@@ -5490,6 +5496,37 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Longer than any buffer: none, without looking.
         assert_eq!(enclosing(&map, span, base, base + span + 1), None);
         assert_eq!(enclosing(&map, 0, base, base + 1), None);
+    }
+
+    #[test]
+    fn aligned_root_views_use_distinct_holding_slots() {
+        let base = 0x58_0000_0000;
+        for stride in [256, 4096, 65536] {
+            let mut seen = [false; 256];
+            for i in 0..10 {
+                let slot = holding_slot(base + i * stride, 1);
+                assert!(!seen[slot], "stride {stride}, view {i}");
+                seen[slot] = true;
+            }
+        }
+        assert_eq!(holding_slot(base, 0), holding_slot(base, 1));
+    }
+
+    #[test]
+    fn holding_cache_checks_the_full_range_and_invalidates_on_reuse() {
+        let base = 0x7f10_0000_0000;
+        assert_eq!(buffer_holding(base, 1), None);
+        register(1, base, 256);
+        // Same slot, different end. Neither answer can satisfy the other query.
+        for _ in 0..2 {
+            assert_eq!(buffer_holding(base, 1), Some((base, 256)));
+            assert_eq!(buffer_holding(base, 257), None);
+        }
+        unregister(1, base);
+        register(2, base, 512);
+        assert_eq!(buffer_holding(base, 257), Some((base, 512)));
+        unregister(2, base);
+        assert_eq!(buffer_holding(base, 257), None);
     }
 
     #[test]

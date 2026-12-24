@@ -100,7 +100,10 @@ fn start() -> &'static std::time::Instant {
     START.get_or_init(std::time::Instant::now)
 }
 
-/// A frame was presented: the step is the time since the one before.
+/// A frame was presented: the step is the time since the one before. Called once a frame, by
+/// `crate::queue::present` alone, on the Metal path too: a second call for the same frame would measure the
+/// moment between the two calls, so every step would be [`STEP_MIN`] and the eye would adapt too slowly at
+/// any rate under 60 frames a second.
 pub(crate) fn presented() {
     if rule() != Rule::Clock {
         return;

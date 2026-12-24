@@ -210,6 +210,8 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   slot's dword in `t253` (`view_shifts`) is `SHIFT_STRUCTURE` (0x80) only while the slot shows a host structure.
   A slot holding another view, traced, sent AMD RDNA 2's walk to an address of no allocation (page fault or GPU
   hang at the world's first frames).
+- With `WINMAC_METAL_RT_TOP_REFIT` above 0 the instances stand in places of their own, and the title's index of an instance is in the
+  top bytes of its ID (bits 15:8) and its contribution (bits 7:0): mask both to 24 bits, and make the index of the two.
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in

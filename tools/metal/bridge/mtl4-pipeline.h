@@ -1283,6 +1283,39 @@ static id<MTLRenderPipelineState> mtl4_lookup_render_archive(int kind, MTL4Pipel
     return nil;
 }
 
+// Whether a pipeline that is in none of the archives is compiled with the archives handed to the compiler too
+// (WINMAC_METAL_LOOKUP_ARCHIVES=1; before, always). They were all searched for it just before, and for a pipeline
+// whose programs are there with other blending or another format the compiler is no faster with them. But its
+// first use of them opens every one: 0.2 to 0.3 s with 87 files, 0.9 to 1.7 s with 266 (3.8 GB) on an M5 Pro
+// (family 10, macOS 27), measured alone; in play the first new screen pass held the picture for 1.2 to 1.4 s.
+static int compiler_reads_archives(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_LOOKUP_ARCHIVES");
+        on = e && strcmp(e, "1") == 0;
+    }
+    return on;
+}
+
+API_AVAILABLE(macos(26.0))
+static MTL4CompilerTaskOptions *mtl4_lookup_options(int kind)
+{
+    if (!compiler_reads_archives() || !use_mtl4_archive_kind(kind)) return nil;
+    MTL4CompilerTaskOptions *o = [MTL4CompilerTaskOptions new];
+    o.lookupArchives = read_mtl4_archives_by_kind[kind];
+    return o;
+}
+
+// A line for a pipeline that took 50 ms or more to compile in play (the first 300): the object it draws is left out
+// that long. `pipeline` is the handle the "render pipeline made" lines name.
+static void note_slow_compile(const char *label, const void *pipeline, u64 ms)
+{
+    static _Atomic u64 lines;
+    if (ms < 50 || prebuild_mode() || atomic_fetch_add(&lines, 1) >= 300) return;
+    fprintf(stderr, "winmac_metal: %s pipeline %p was in no archive: compiled in %llu ms\n", label, pipeline, (unsigned long long)ms);
+}
+
 API_AVAILABLE(macos(26.0))
 static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, const char *label, MTL4PipelineDescriptor *d4, NSError **out_err)
 {
@@ -1294,14 +1327,11 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
         return pipeline;
     }
     if (has_arc) atomic_fetch_add(&archive_misses, 1);
-    MTL4CompilerTaskOptions *opts4 = nil;
-    if (has_arc) {
-        opts4 = [MTL4CompilerTaskOptions new];
-        opts4.lookupArchives = read_mtl4_archives_by_kind[archive_kind];
-    }
+    MTL4CompilerTaskOptions *opts4 = mtl4_lookup_options(archive_kind);
     NSError *err = nil;
     __block int compiled_slot = 0;
     __block u64 dirty_after = 0;
+    u64 t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pipeline = compile_with_retry(label, &err, ^id(NSError **e) {
         int s = mtl4_acquire_slot_rdlock(archive_kind);
         id<MTL4Compiler> comp4 = mtl4_compilers[archive_kind][s];
@@ -1315,6 +1345,7 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
     });
     if (pipeline) {
         atomic_fetch_add(&archive_added, 1);
+        note_slow_compile(label, (__bridge const void *)pipeline, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 1000000);
         if (dirty_after) schedule_mtl4_archive_flush(archive_kind, compiled_slot, dirty_after);
     } else if (is_transient_compiler_error(err)) {
         if (out_err) *out_err = err;

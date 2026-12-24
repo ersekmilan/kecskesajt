@@ -300,18 +300,30 @@ static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 static RENDER_PERCENT: OnceLock<i32> = OnceLock::new();
 
-// From half size (FSR 4's Performance ratio; FSR 4 Lite's GPU check passes 960x544 -> 1920x1080) up to the title's
-// quality scale. Balanced is 58%; below it the game runs faster on GPU-bound Macs and looks softer.
+// Up to the title's quality scale. Balanced is 58%; below it the game runs faster on GPU-bound Macs and looks softer.
+// Half size is FSR 4's Performance ratio (FSR 4 Lite's GPU check passes 960x544 -> 1920x1080). 44% is for a finer
+// output: 1008x624 -> 2304x1440, about the pixels Balanced renders at 1728x1080.
 fn render_percent(mode: &str) -> Option<i32> {
     match mode.trim() {
         "balanced" => Some(58),
-        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (50..=66).contains(p)),
+        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (44..=66).contains(p)),
     }
 }
 
 // Round each dimension to the title's 16-pixel grid.
 fn scaled_side(output: i32, percent: i32) -> i32 {
     (((i64::from(output) * i64::from(percent) + 800) / 1600) * 16) as i32
+}
+
+// The height: on the same grid, but never a multiple of 64. The Series X profile's two sizes with such a height went wrong
+// (black skin at 1536x960, coloured water at 1332x832; `winmac_loader::upscaler`); not seen on this profile, not risked.
+fn scaled_height(output: i32, percent: i32) -> i32 {
+    let near = scaled_side(output, percent);
+    if near % 64 != 0 {
+        return near;
+    }
+    let asked = i64::from(output) * i64::from(percent);
+    if asked >= i64::from(near) * 100 { near + 16 } else { near - 16 }
 }
 
 extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32, x: i32, y: i32) -> i32 {
@@ -334,7 +346,7 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     } else {
         percent
     };
-    let (w, h) = (scaled_side(x, percent), scaled_side(y, percent));
+    let (w, h) = (scaled_side(x, percent), scaled_height(y, percent));
     // SAFETY: the verified function writes these two output dimensions and returns the height.
     unsafe {
         if result != height.read() || w > width.read() || h > result {
@@ -491,7 +503,7 @@ pub fn render_mode(base: usize, image_size: usize) {
         return;
     }
     let Some(percent) = render_percent(&mode) else {
-        tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 50% through 66%, keeping the title's size");
+        tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 44% through 66%, keeping the title's size");
         return;
     };
     let size = winmac_game::hooks::Function {
@@ -961,12 +973,19 @@ fn balanced_render_dimensions() {
 #[test]
 fn render_percent_is_bounded_and_grid_aligned() {
     assert_eq!(render_percent("balanced"), Some(58));
-    for invalid in ["quality", "49%", "67%", "65", "0.65", ""] {
+    for invalid in ["quality", "43%", "67%", "65", "0.65", ""] {
         assert_eq!(render_percent(invalid), None);
     }
     for (mode, expected) in [("50%", (960, 544)), ("52%", (992, 560)), ("54%", (1040, 576)), ("58%", (1120, 624)), ("62%", (1184, 672)), ("65%", (1248, 704)), ("66%", (1264, 720))] {
         let p = render_percent(mode).unwrap();
         assert_eq!((scaled_side(1920, p), scaled_side(1080, p)), expected);
+    }
+    for (mode, expected) in [("44%", (1008, 624)), ("50%", (1152, 720)), ("58%", (1344, 848))] {
+        let p = render_percent(mode).unwrap();
+        assert_eq!((scaled_side(2304, p), scaled_height(1440, p)), expected);
+    }
+    for output in [720, 936, 1080, 1440] {
+        assert!((44..=66).all(|p| scaled_height(output, p) % 64 != 0 && (scaled_height(output, p) - scaled_side(output, p)).abs() <= 16));
     }
 }
 

@@ -49,15 +49,20 @@ pub const SLOT_INSTANCES: u8 = 248;
 pub const SLOT_POOL: u8 = 254;
 pub const NO_COPY: u32 = 0xffff_ffff;
 
+/// Where the host ray-tracing structure a query traces is bound.
+#[derive(Clone, Copy)]
+pub(crate) enum Structure {
+    /// Fixed slot in a descriptor table: bound at root SRV
+    /// `t<SLOT_STRUCTURE + k> space1` with user-data `USER_STRUCTURE + k`.
+    Table { k: u8, slot: u8, dword: u32 },
+    /// View loaded from `RootType::ResourceHeap` at `(block, inst)`.
+    Heap { load: resource::Site },
+}
+
 /// A query and the structure it traces.
 pub(crate) struct Planned {
     pub query: Query,
-    /// The structure's root SRV is `t<SLOT_STRUCTURE + k>`.
-    pub k: u8,
-    /// The title's root parameter, a descriptor table, and the dword in it
-    /// where the structure view stands.
-    pub slot: u8,
-    pub dword: u32,
+    pub structure: Structure,
     /// The query's number, from 1: a node pointer the query leaves is
     /// `1 + 8 * id` ([`pointer`]), so code that two walks share (a lane
     /// that commits at one skips the other, and both go on to load the
@@ -247,6 +252,7 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
         return None;
     }
     WHY.with(|w| *w.borrow_mut() = None);
+    LAST_TAKEN.with(|t| *t.borrow_mut() = false);
     let Some((p, queries)) = take_all(input.p) else {
         return None;
     };
@@ -266,8 +272,11 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
     let mut roots = Vec::new();
     for query in queries {
         let at_load = |offset: usize| site_at(offset).and_then(|site| res.scalar.iter().find(|(s, _)| *s == site)).map(|s| s.1);
-        let found = query.view.and_then(at_load);
-        let Some(address) = found else {
+        let Some(load_site) = query.view.and_then(site_at) else {
+            note(format!("the query at {:#x} traces a view that is not read from a load", query.at));
+            return None;
+        };
+        let Some(address) = res.scalar.iter().find(|(s, _)| *s == load_site).map(|s| s.1) else {
             note(format!("the query at {:#x} traces a view that is not read from a load", query.at));
             return None;
         };
@@ -285,28 +294,53 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
             note(format!("the query at {:#x} traces a view not in a root parameter ({})", query.at, address.param));
             return None;
         };
-        if rp.root != RootType::Table || address.dynamic.is_some() || address.offset % 4 != 0 {
-            note(format!("the query at {:#x} traces a view that is not a table's", query.at));
-            return None;
-        }
-        let view = (rp.slot, address.offset / 4);
-        let k = match views.iter().position(|v| *v == view) {
-            Some(k) => k,
-            None => {
-                views.push(view);
-                views.len() - 1
+        let structure = match rp.root {
+            RootType::Table if address.dynamic.is_none() && address.offset % 4 == 0 => {
+                let view = (rp.slot, address.offset / 4);
+                let k = match views.iter().position(|v| *v == view) {
+                    Some(k) => k,
+                    None => {
+                        views.push(view);
+                        views.len() - 1
+                    }
+                };
+                if k >= usize::from(STRUCTURES) {
+                    return None;
+                }
+                #[cfg(test)]
+                if std::env::var("SITES_DEBUG").is_ok() {
+                    eprintln!("planned: query at {:#x} traces view {k}: root parameter {} dword {}", query.at, view.0, view.1);
+                }
+                Structure::Table { k: k as u8, slot: view.0, dword: view.1 }
+            }
+            RootType::ResourceHeap => {
+                if res.waterfall.loads.contains(&load_site) {
+                    note(format!("the query at {:#x} traces a per-lane heap view", query.at));
+                    return None;
+                }
+                let reads_vertices = query.fields.iter().any(|f| f.1 == crate::ir::sites::Field::TriangleVertex)
+                    || query
+                        .candidates
+                        .as_ref()
+                        .is_some_and(|c| c.fields.iter().any(|f| f.1 == crate::ir::sites::Field::TriangleVertex));
+                if reads_vertices {
+                    note(format!("the query at {:#x} reads triangle vertices from a heap structure", query.at));
+                    return None;
+                }
+                #[cfg(test)]
+                if std::env::var("SITES_DEBUG").is_ok() {
+                    eprintln!("planned: query at {:#x} traces resource heap view loaded at {:?}", query.at, load_site);
+                }
+                Structure::Heap { load: load_site }
+            }
+            _ => {
+                note(format!("the query at {:#x} traces a view that is not a table's", query.at));
+                return None;
             }
         };
-        if k >= usize::from(STRUCTURES) {
-            return None;
-        }
         roots.extend(query.root);
-        #[cfg(test)]
-        if std::env::var("SITES_DEBUG").is_ok() {
-            eprintln!("planned: query at {:#x} traces view {k}: root parameter {} dword {}", query.at, view.0, view.1);
-        }
         let id = planned.len() as u32 + 1;
-        planned.push(Planned { query, k: k as u8, slot: view.0, dword: view.1, id });
+        planned.push(Planned { query, structure, id });
     }
     let form = Form { p, st, io, res };
     let input = EmitInput { c: input.c, native, p: &form.p, st: &form.st, io: &form.io, res: &form.res };
@@ -326,11 +360,21 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
     PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { queries: planned, roots, pointers })));
     let made = emit_form(&input, options, None);
     PLAN.with(|p| *p.borrow_mut() = None);
-    made.map_err(|e| note(format!("not lowered: {e}"))).ok()
+    match made {
+        Ok(shader) => {
+            LAST_TAKEN.with(|t| *t.borrow_mut() = true);
+            Some(shader)
+        }
+        Err(e) => {
+            note(format!("not lowered: {e}"));
+            None
+        }
+    }
 }
 
 thread_local! {
     static WHY: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_TAKEN: RefCell<bool> = const { RefCell::new(false) };
 }
 
 fn note(why: String) {
@@ -341,4 +385,61 @@ fn note(why: String) {
 /// as queries (a diagnostic), taken.
 pub fn last_why() -> Option<String> {
     WHY.with(|w| w.borrow_mut().take())
+}
+
+/// Whether the last program on this thread was translated with host ray
+/// queries (including heap-indexed structures), taken.
+pub fn last_taken() -> bool {
+    LAST_TAKEN.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::shader::{NULL_STRUCTURE_VIEW, Shader, flags};
+
+    #[test]
+    fn heap_structure_handle_clamps_and_annotates_rtas_kind() {
+        let mut s = Shader::new(false);
+        let idx = s.m.i32(42);
+        let _h = s.heap_structure_handle(s.entry, idx, false);
+        assert_ne!(s.flags & flags::RAY_QUERIES, 0);
+        assert_ne!(s.flags & flags::RESOURCE_HEAP, 0);
+        s.m.terminate(s.entry, super::super::bitcode::Term::Ret);
+        let dxil = s.finish();
+        assert!(!dxil.is_empty());
+        assert_eq!(NULL_STRUCTURE_VIEW, super::super::HEAP_VIEWS - 4);
+    }
+
+    #[test]
+    fn uses_ray_queries_reads_sfi0_tier_1_1_bit_only() {
+        let make_host = |dxil: Vec<u8>| super::super::HostShader {
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: true,
+            heap_writes: false,
+            view_marks: false,
+            host_reads: std::sync::Arc::new(Vec::new()),
+        };
+
+        let mut rq = Shader::new(false);
+        let idx = rq.m.i32(0);
+        let _ = rq.heap_structure_handle(rq.entry, idx, false);
+        rq.m.terminate(rq.entry, super::super::bitcode::Term::Ret);
+        assert!(make_host(rq.finish()).uses_ray_queries());
+
+        let mut plain = Shader::new(false);
+        plain.flags |= flags::RESOURCE_HEAP;
+        plain.m.terminate(plain.entry, super::super::bitcode::Term::Ret);
+        assert!(!make_host(plain.finish()).uses_ray_queries());
+    }
 }

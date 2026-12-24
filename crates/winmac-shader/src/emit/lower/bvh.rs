@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
+use crate::emit::bitcode::{Bin, Cast, Module, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::emit::UserData;
@@ -261,9 +261,29 @@ impl Lower<'_> {
     ///   under the cap;
     /// * a register nothing reads, or one the walk leaves as it was: its
     ///   value on entry.
+    fn query_structure(&mut self, structure: crate::emit::queries::Structure) -> Result<V, Why> {
+        use crate::emit::queries::{SLOT_STRUCTURE, Structure, USER_STRUCTURE};
+        match structure {
+            Structure::Table { k, slot, dword } => {
+                let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+                let index = free + 4 + u32::from(k);
+                self.user_reads.insert(
+                    index,
+                    UserData { index, slot, root: RootType::Other(USER_STRUCTURE + u32::from(k)), dword },
+                );
+                self.s.user_data = self.s.user_data.max(index + 1);
+                Ok(self.s.structure_handle(SLOT_STRUCTURE + k))
+            }
+            Structure::Heap { load } => {
+                self.heap[0] = true;
+                let index = self.heap_index(load, 0, false)?;
+                Ok(self.s.heap_structure_handle(self.cur, index, false))
+            }
+        }
+    }
+
     fn query(&mut self, inst: &Inst, q: &crate::emit::queries::Planned, b: usize, i: usize) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
-        use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
         use crate::ir::sites::{Cull, Opaque, Role, TMin};
         const FORCE_OPAQUE: u32 = 0x01;
         const ACCEPT_FIRST_HIT: u32 = 0x04;
@@ -294,15 +314,8 @@ impl Lower<'_> {
             });
         }
         // The host is told which of the title's views the structure is: a
-        // user-data dword it does not fill, past the console's own.
-        let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
-        let index = free + 4 + u32::from(q.k);
-        self.user_reads.insert(
-            index,
-            UserData { index, slot: q.slot, root: RootType::Other(USER_STRUCTURE + u32::from(q.k)), dword: q.dword },
-        );
-        self.s.user_data = self.s.user_data.max(index + 1);
-        let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
+        // table slot (user-data dword it does not fill) or a heap index.
+        let structure = self.query_structure(q.structure)?;
         // Occlusion-only walks that read no distance, barycentrics, facing, or
         // committed hit fields can end BVH traversal on the first opaque hit.
         let accept_first = q.query.fields.is_empty()
@@ -330,6 +343,14 @@ impl Lower<'_> {
         let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         self.query_handles.push((q.query.at, rq));
         // Only a ray the host can be given is traced; another is a miss.
+        let dyn_flags = match q.query.flags {
+            None => self.s.m.i32(0),
+            Some(v) => {
+                let x = self.i32_of(v)?;
+                let valid_bits = self.s.m.i32(0x3FF);
+                self.s.m.bin(self.cur, Bin::And, x, valid_bits)
+            }
+        };
         let valid = self.ray_valid(&ray, t_min);
         let traced = match guard {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
@@ -337,7 +358,6 @@ impl Lower<'_> {
         };
         let at = self.begin_guarded(Some(traced));
         let c = self.cur;
-        let zero = self.s.m.i32(0);
         let mask = self.s.m.i32(u32::from(q.query.mask));
         self.s.op(
             c,
@@ -345,7 +365,7 @@ impl Lower<'_> {
             Attr::NoUnwind,
             void,
             179,
-            &[rq, structure, zero, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+            &[rq, structure, dyn_flags, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
         );
         let (step, done) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::Br(step));
@@ -403,11 +423,20 @@ impl Lower<'_> {
     /// Whether a ray is one to trace on the host: t min not above t max and
     /// no component a NaN. The console's walk of any other ray tests
     /// nodes and commits nothing; the host's answer to one is not defined.
+    /// With [`Mac::ray_strict`] also every component finite and a direction
+    /// that is not zero (a denormal counts as zero: the host flushes it),
+    /// read from the exponent bits, which no float optimisation folds.
     fn ray_valid(&mut self, ray: &[V], t_min: V) -> V {
-        let c = self.cur;
+        let (c, strict) = (self.cur, self.x.mac.ray_strict);
         let mut ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
+        // The strict test reads the exponent bits itself and finds NaNs too.
+        if strict || !self.x.mac.nan_bits {
+            return parts_valid(&mut self.s.m, c, strict, ok, &ray[1..7]);
+        }
         for &x in &ray[1..7] {
-            let ordered = self.s.m.cmp(c, pred::ORD, x, x);
+            let nan = self.is_nan(x);
+            let yes = self.s.m.bool(true);
+            let ordered = self.s.m.bin(c, Bin::Xor, nan, yes);
             ok = self.s.m.bin(c, Bin::And, ok, ordered);
         }
         ok
@@ -425,7 +454,6 @@ impl Lower<'_> {
         i: usize,
     ) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
-        use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
         use crate::ir::sites::{Cull, Mask, Opaque};
         let guard = self.guard(b, i)?;
         let read = |l: &mut Self, reg: Reg| -> Result<V, Why> {
@@ -452,14 +480,15 @@ impl Lower<'_> {
                 self.s.m.bin(self.cur, Bin::And, x, low)
             }
         };
-        let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
-        let index = free + 4 + u32::from(q.k);
-        self.user_reads.insert(
-            index,
-            UserData { index, slot: q.slot, root: RootType::Other(USER_STRUCTURE + u32::from(q.k)), dword: q.dword },
-        );
-        self.s.user_data = self.s.user_data.max(index + 1);
-        let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
+        let dyn_flags = match c.flags {
+            None => self.s.m.i32(0),
+            Some(reg) => {
+                let x = read(self, reg)?;
+                let valid_bits = self.s.m.i32(0x3FF);
+                self.s.m.bin(self.cur, Bin::And, x, valid_bits)
+            }
+        };
+        let structure = self.query_structure(q.structure)?;
         let flags = match q.query.opaque {
             Opaque::Force => 0x01,
             Opaque::Only => 0x80,
@@ -497,7 +526,7 @@ impl Lower<'_> {
             Attr::NoUnwind,
             void,
             179,
-            &[rq, structure, zero, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+            &[rq, structure, dyn_flags, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
         );
         self.end_guarded(at, &[]);
         for &(reg, k) in &c.fixed {
@@ -513,6 +542,18 @@ impl Lower<'_> {
             self.write(inst, reg, x, None);
         }
         Ok(())
+    }
+
+    /// The ID (202, 208) or the contribution (214, 215) of a query's instance: 24 bits, with [`super::super::ray_places`] under
+    /// half of the title's index.
+    fn instance_word(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        let i32t = self.s.t.i32;
+        let word = self.s.op(block, "rayQuery_StateScalar.i32", super::Attr::ReadOnly, i32t, opcode, &[rq]);
+        if !super::super::ray_places() {
+            return word;
+        }
+        let low = self.s.m.i32(0x00FF_FFFF);
+        self.s.m.bin(block, Bin::And, word, low)
     }
 
     /// The stepping instruction: the query's next candidate, or once its
@@ -558,7 +599,7 @@ impl Lower<'_> {
         let front_c = self.s.op(cand, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[rq]);
         let u_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x0]);
         let v_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x1]);
-        let n_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 214, &[rq]);
+        let n_c = self.instance_word(cand, rq, 214);
         let g_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]);
         let p_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]);
         self.s.m.terminate(cand, Term::Br(join));
@@ -571,7 +612,7 @@ impl Lower<'_> {
         let front_l = self.s.op(last, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]);
         let u_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x0]);
         let v_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x1]);
-        let n_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 215, &[rq]);
+        let n_l = self.instance_word(last, rq, 215);
         let g_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let p_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]);
         let nearer = self.s.m.cmp(last, pred::OLT, t_l, extent);
@@ -747,17 +788,25 @@ impl Lower<'_> {
         let f32t = self.s.t.f32;
         // The dwords of the field of the committed hit (`false`) or of the
         // candidate, of the query `rq` whose structure is view `k`.
-        let of = |l: &mut Self, candidate: bool, rq: V, k: u8| -> Vec<V> {
+        let of = |l: &mut Self, candidate: bool, rq: V, k: Option<u8>| -> Vec<V> {
             let c = l.cur;
             let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
             match field {
                 Field::InstanceBase => vec![l.s.m.i32(0)],
-                // CommittedInstanceIndex / CandidateInstanceIndex.
+                // CommittedInstanceIndex / CandidateInstanceIndex; or the title's index out of the top bytes of the two below.
+                Field::InstanceIndex if super::super::ray_places() => {
+                    let (id, contribution) = (state(l, if candidate { 202 } else { 208 }), state(l, if candidate { 214 } else { 215 }));
+                    let (top, high, eight) = (l.s.m.i32(24), l.s.m.i32(0xFF00), l.s.m.i32(16));
+                    let id = l.s.m.bin(c, Bin::LShr, id, eight);
+                    let id = l.s.m.bin(c, Bin::And, id, high);
+                    let contribution = l.s.m.bin(c, Bin::LShr, contribution, top);
+                    vec![l.s.m.bin(c, Bin::Or, id, contribution)]
+                }
                 Field::InstanceIndex => vec![state(l, if candidate { 201 } else { 207 })],
                 // InstanceID.
-                Field::InstanceId => vec![state(l, if candidate { 202 } else { 208 })],
+                Field::InstanceId => vec![l.instance_word(c, rq, if candidate { 202 } else { 208 })],
                 // InstanceContributionToHitGroupIndex.
-                Field::InstanceContribution => vec![state(l, if candidate { 214 } else { 215 })],
+                Field::InstanceContribution => vec![l.instance_word(c, rq, if candidate { 214 } else { 215 })],
                 // GeometryIndex, in the node's place: above its low byte.
                 Field::TriangleGeometry => {
                     let g = state(l, if candidate { 203 } else { 209 });
@@ -795,6 +844,7 @@ impl Lower<'_> {
                 Field::TriangleVertex => {
                     use crate::emit::queries::{NO_COPY, SLOT_INSTANCES, SLOT_POOL};
                     let slot = vertex.expect("made above");
+                    let k = k.expect("triangle vertices require a table structure");
                     let instances = l.s.root_uav_handle(SLOT_INSTANCES + k, false);
                     let pool = l.s.root_uav_handle(SLOT_POOL, false);
                     let instance = state(l, if candidate { 201 } else { 207 });
@@ -848,11 +898,19 @@ impl Lower<'_> {
                 }
             }
         };
-        // The structure view of each query.
-        let view = |at: usize| -> u8 {
-            crate::emit::queries::current().and_then(|plan| plan.queries.iter().find(|q| q.query.at == at).map(|q| q.k)).unwrap_or(0)
+        // The structure view of each query (`None` for a heap-indexed view).
+        let view = |at: usize| -> Option<u8> {
+            crate::emit::queries::current().and_then(|plan| {
+                plan.queries.iter().find(|q| q.query.at == at).and_then(|q| match q.structure {
+                    crate::emit::queries::Structure::Table { k, .. } => Some(k),
+                    crate::emit::queries::Structure::Heap { .. } => None,
+                })
+            })
         };
-        let views: Vec<u8> = queries.iter().map(|q| view(q.0)).collect();
+        let views: Vec<Option<u8>> = queries.iter().map(|q| view(q.0)).collect();
+        if field == Field::TriangleVertex && views.iter().any(Option::is_none) {
+            return Err("triangle vertices from a heap structure");
+        }
         let zeros = |l: &mut Self, xs: &[V]| -> Vec<(V, V)> {
             let zero = l.s.m.i32(0);
             xs.iter().map(|&x| (x, zero)).collect()
@@ -1440,4 +1498,76 @@ fn wide64(l: &mut Lower<'_>, lo: V, hi: V) -> V {
     let k32 = l.s.m.int_const(i64t, 32);
     let hi = l.s.m.bin(c, Bin::Shl, hi, k32);
     l.s.m.bin(c, Bin::Or, lo, hi)
+}
+
+/// `ok`, and each part of a ray (origin xyz, direction xyz) one the host
+/// takes ([`Lower::ray_valid`]).
+fn parts_valid(m: &mut Module, c: usize, strict: bool, mut ok: V, parts: &[V]) -> V {
+    if strict {
+        let (exponent, zero, int) = (m.i32(0x7F80_0000), m.i32(0), m.int(32));
+        let mut direction = zero;
+        for (k, &x) in parts.iter().enumerate() {
+            let bits = m.cast(c, Cast::Bitcast, x, int);
+            let e = m.bin(c, Bin::And, bits, exponent);
+            let finite = m.cmp(c, pred::NE, e, exponent);
+            ok = m.bin(c, Bin::And, ok, finite);
+            if k >= 3 {
+                direction = m.bin(c, Bin::Or, direction, e);
+            }
+        }
+        let moves = m.cmp(c, pred::NE, direction, zero);
+        return m.bin(c, Bin::And, ok, moves);
+    }
+    for &x in parts {
+        let ordered = m.cmp(c, pred::ORD, x, x);
+        ok = m.bin(c, Bin::And, ok, ordered);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Module, V, parts_valid, pred};
+
+    const GOOD: [f32; 6] = [1.0, -2.0, 3.0, 0.0, 0.0, -1.0];
+
+    /// The check of a ray whose parts are constants.
+    fn check(strict: bool, ray: [f32; 6]) -> (Module, V) {
+        let mut m = Module::default();
+        let (c, ok) = (m.new_block(), m.bool(true));
+        let parts = ray.map(|x| m.f32(x.to_bits()));
+        let v = parts_valid(&mut m, c, strict, ok, &parts);
+        (m, v)
+    }
+
+    #[test]
+    fn a_strict_ray_is_finite_and_has_a_direction() {
+        let traced = |ray| {
+            let (m, v) = check(true, ray);
+            m.constant_value(v)
+        };
+        assert_eq!(traced(GOOD), Some(1));
+        assert_eq!(traced([0.0, 0.0, f32::MAX, f32::MIN_POSITIVE, 0.0, 0.0]), Some(1));
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for k in 0..6 {
+                let mut ray = GOOD;
+                ray[k] = bad;
+                assert_eq!(traced(ray), Some(0), "{bad} in part {k}");
+            }
+        }
+        // The largest denormal counts as zero.
+        for none in [0.0, -0.0, f32::from_bits(0x007F_FFFF)] {
+            assert_eq!(traced([1.0, 2.0, 3.0, none, none, none]), Some(0), "direction {none:e}");
+        }
+    }
+
+    /// Off, the parts are compared as floats; on, only their bits are read.
+    #[test]
+    fn only_the_strict_check_reads_the_exponent() {
+        for strict in [false, true] {
+            let (m, v) = check(strict, GOOD);
+            let ordered = m.describe(v, 16).matches(&format!("Cmp{}(", pred::ORD)).count();
+            assert_eq!((ordered, m.has_i32_const(0x7F80_0000)), if strict { (0, true) } else { (6, false) });
+        }
+    }
 }

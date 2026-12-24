@@ -48,7 +48,7 @@ fn a_program_gets_the_clean_up_of_its_scope() {
         let _outer = CleanScope::new(clean::ALL);
         assert_eq!(Shader::new(true).clean, clean::ALL);
         {
-            let _inner = CleanScope::new(clean::DEAD | 64);
+            let _inner = CleanScope::new(clean::DEAD | 1 << 20);
             assert_eq!(
                 Shader::new(true).clean,
                 clean::DEAD | base,

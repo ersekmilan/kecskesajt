@@ -613,3 +613,39 @@ fn dxil_fast_math_simplifies_emulated_lowerings() {
         );
     }
 }
+
+// ---- NaN tests on the bits (`Mac::nan_bits`) ----
+
+/// `v_cndmask_b32` (VOP2).
+const V_CNDMASK_B32: u32 = 0x01;
+
+/// `v_cmp_<op>_f32 vcc, v1, v2` (VOPC), then `v_cndmask_b32 v0, 0, v1, vcc`.
+fn compare_then_select(op: u32) -> [u32; 2] {
+    [0x7C00_0000 | op << 17 | 2 << 9 | 257, vop2(V_CNDMASK_B32, 0, ZERO, 1)]
+}
+
+#[test]
+fn nan_bits_change_the_nan_tests_and_nothing_else() {
+    let text = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        gfx10::decode(&code).expect("decodes")[0].text(true)
+    };
+    let bits = Mac { nan_bits: true, ..Mac::default() };
+    // (opcode, name, whether its NaN part changes): o, u and the unordered
+    // compares do; the ordered ones are false for a NaN on any host and stay.
+    for (op, name, changes) in [
+        (0x07, "o", true),
+        (0x08, "u", true),
+        (0x09, "nge", true),
+        (0x0D, "neq", true),
+        (0x0E, "nlt", true),
+        (0x01, "lt", false),
+        (0x02, "eq", false),
+        (0x05, "lg", false),
+    ] {
+        let body = compare_then_select(op);
+        assert!(text(&body).starts_with(&format!("v_cmp_{name}_f32")), "{}", text(&body));
+        let (off, on) = (lowered(&body, Mac::default()), lowered(&body, bits));
+        assert_eq!(off.dxil != on.dxil, changes, "v_cmp_{name}_f32");
+    }
+}

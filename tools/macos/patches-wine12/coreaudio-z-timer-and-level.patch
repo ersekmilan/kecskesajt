@@ -1,0 +1,133 @@
+winecoreaudio: the stream timer on the real-time policy, and a level that comes down again
+
+With every core busy the timer of an event-driven stream woke later than the cushion lasts and the stream ran dry.
+Afterwards it made up for the missed ticks, the client wrote more than the device had room for, and since both then run
+at the same rate the buffer stayed full for good: each period waited about 10 ms for room, the title's mixer fell from
+187.5 to about 172 blocks a second and the sound crackled until the stream was closed. WINMAC_AUDIO_TIMER_RT=0 and
+WINMAC_AUDIO_LEVEL=0 turn the two halves off.
+
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -48,6 +48,10 @@
+ #include <AudioToolbox/AudioConverter.h>
+ #include <AudioUnit/AudioUnit.h>
+ #include <os/lock.h>
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/thread_policy.h>
++#include <pthread.h>
+ 
+ #undef LoadResource
+ #undef CompareString
+@@ -111,6 +115,8 @@
+     BOOL cushion_hold;
+     UINT32 underruns, underrun_frames, cb_frames, holds, reported_underruns;
+     UINT64 report_at_frames;
++    /* Ticks in a row that found more than the cushion wants, and ticks left out for it (see unix_timer_loop). */
++    UINT32 high_ticks, skipped_ticks, reported_skips;
+ };
+ 
+ /* An event-driven client that writes one period at each event (Wine's spatial audio streams do) never has
+@@ -140,6 +146,14 @@
+         on = env && !strcmp(env, "1");
+     }
+     return on;
++}
++
++/* WINMAC_AUDIO_TIMER_RT=0: the stream's timer thread stays at an ordinary thread's priority.
++ * WINMAC_AUDIO_LEVEL=0: no tick is left out when the buffer holds too much. Both are on unless set to 0. */
++static BOOL not_off(const char *name)
++{
++    const char *env = getenv(name);
++    return !env || strcmp(env, "0");
+ }
+ 
+ static ULONG_PTR zero_bits = 0;
+@@ -1871,24 +1885,74 @@
+     os_unfair_lock_unlock(&stream->lock);
+     params->result = S_OK;
+     return STATUS_SUCCESS;
++}
++
++/* The timer is what the client writes its periods by. At an ordinary priority it wakes late by more than the
++ * cushion once every core is busy, and the stream runs dry. */
++static void timer_thread_realtime(REFERENCE_TIME period)
++{
++    mach_timebase_info_data_t tb;
++    thread_time_constraint_policy_data_t tc;
++    double ns_to_abs, period_ns = period * 100.0, computation_ns = 300000, constraint_ns = 1500000;
++
++    /* The kernel refuses a policy whose times are longer than its period. */
++    if(period_ns > 0){
++        constraint_ns = min(constraint_ns, period_ns);
++        computation_ns = min(computation_ns, constraint_ns);
++    }
++    mach_timebase_info(&tb);
++    ns_to_abs = (double)tb.denom / tb.numer;
++    tc.period = period_ns * ns_to_abs;
++    tc.computation = computation_ns * ns_to_abs;
++    tc.constraint = constraint_ns * ns_to_abs;
++    tc.preemptible = TRUE;
++    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
++                      THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+ }
+ 
++/* Whether this tick is better left out. Ticks missed while the stream ran dry are made up for afterwards, so the
++ * client writes more than the device has room for. Both then run at the same rate, so the excess stays for good:
++ * the buffer is full at every tick and the client waits most of a period for room each time, which holds its mixer
++ * back and is heard as crackling until the stream is closed. One tick left out takes one period off the level, and
++ * nothing already written is lost. */
++static BOOL level_too_high(struct coreaudio_stream *stream)
++{
++    BOOL skip = FALSE;
++
++    if(!stream->cushion_frames) return FALSE;
++    os_unfair_lock_lock(&stream->lock);
++    if(stream->playing && !stream->cushion_hold && stream->cb_frames &&
++       stream->held_frames > stream->cb_frames + stream->cushion_frames + stream->period_frames){
++        if(++stream->high_ticks >= 4){
++            stream->high_ticks = 0;
++            stream->skipped_ticks++;
++            skip = TRUE;
++        }
++    }else
++        stream->high_ticks = 0;
++    os_unfair_lock_unlock(&stream->lock);
++    return skip;
++}
++
+ static void unix_timer_loop(void *args)
+ {
+     struct coreaudio_stream *stream = args;
+     LARGE_INTEGER delay, next, last;
++    BOOL level = not_off("WINMAC_AUDIO_LEVEL");
+     int adjust;
+ 
+     /* Only event-driven streams have an event for this timer to signal. */
+     if (!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
+         return;
+ 
++    if(not_off("WINMAC_AUDIO_TIMER_RT")) timer_thread_realtime(stream->period);
++
+     delay.QuadPart = -stream->period;
+     NtQueryPerformanceCounter(&last, NULL);
+     next.QuadPart = last.QuadPart + stream->period;
+ 
+     while(!stream->please_quit){
+-        NtSetEvent(stream->event, NULL);
++        if(!level || !level_too_high(stream)) NtSetEvent(stream->event, NULL);
+         NtDelayExecution(FALSE, &delay);
+         NtQueryPerformanceCounter(&last, NULL);
+ 
+@@ -2071,6 +2135,11 @@
+         stream->getbuf_last = 0;
+ 
+         if(audio_diag() && stream->written_frames >= stream->report_at_frames){
++            if(stream->skipped_ticks != stream->reported_skips)
++                fprintf(stderr, "winmac_coreaudio: stream %p left out %u ticks in the last 5 s to bring its level down "
++                        "(%u in all), held %u\n", stream, stream->skipped_ticks - stream->reported_skips,
++                        stream->skipped_ticks, stream->held_frames);
++            stream->reported_skips = stream->skipped_ticks;
+             if(stream->underruns != stream->reported_underruns)
+                 fprintf(stderr, "winmac_coreaudio: stream %p ran dry %u times in the last 5 s (%u in all, %u frames of silence), "
+                         "held %u, callback %u, period %u, cushion %u, waits %u, event-driven %d\n",

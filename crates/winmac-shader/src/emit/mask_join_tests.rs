@@ -100,6 +100,31 @@ fn branched(source: u8) -> Vec<u32> {
     w
 }
 
+/// Wave32: s6 holds the mask of lanes below 24. The lanes below 16 use
+/// its register for data instead, setting a flag to skip the mask read.
+/// If `skip_read` is false, those lanes can read the reused register.
+/// Leaves the result in v3, which is 1 only in lanes 16..24 when valid.
+pub(super) fn reused_scalar_mask_body(skip_read: bool) -> Vec<u32> {
+    vec![
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xD4C4_0006,
+        0x0002_0098, // v_cmp_gt_u32 s6, 24, v0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE88_3C6A, // s_and_saveexec_b32 s8, vcc_lo
+        0xBF88_0002, // s_cbranch_execz -> restore
+        0xB006_0092, // s_movk_i32 s6, 146
+        if skip_read { 0x7E02_02C1 } else { 0x7E02_0280 }, // v_mov_b32 v1, -1 or 0
+        0xBEFE_0308, // s_mov_b32 exec_lo, s8
+        0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+        0xBE8A_3C6A, // s_and_saveexec_b32 s10, vcc_lo
+        0xBF88_0002, // s_cbranch_execz -> restore
+        0xD501_0003,
+        0x0019_0280, // v_cndmask_b32 v3, 0, 1, s6
+        0xBEFE_030A, // s_mov_b32 exec_lo, s10
+    ]
+}
+
 /// `native` lowered for a host of 32-lane waves (`host_wave32`) or of 64,
 /// with half-local reads (`reads`) or without.
 pub(super) fn lowered(

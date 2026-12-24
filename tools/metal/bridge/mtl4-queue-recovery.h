@@ -5,6 +5,8 @@
 // All macOS 26+ APIs are guarded by API_AVAILABLE(macos(26.0)) so macOS 15.0
 // dual-arch builds compile cleanly with -Werror=unguarded-availability-new.
 
+#include <pthread.h>
+
 enum {
     MTL4_TRAIL_RING = 64,
     MTL4_TRAIL_PIPES = 8,
@@ -34,8 +36,6 @@ static u64 mtl4_trail_last_log_ns = 0;
 static id<MTLBuffer> mtl4_mark_buf;
 static id<MTLBuffer> mtl4_mark_src;
 static id<MTLBuffer> mtl4_probe_src;
-static __strong id mtl4_probe_alloc;
-static __strong id mtl4_probe_cb;
 static NSMutableArray *mtl4_retired_queues;
 
 static _Atomic uint64_t mtl4_recover_pending = 0;
@@ -68,8 +68,10 @@ static int mtl4_take_recover(_Atomic uint64_t *slot, uint32_t cur_gen)
     if (pgen != 0 && pgen < cur_gen) return 0;
     return (int)psev;
 }
-static unsigned mtl4_queue_replaces = 0;
-static unsigned mtl4_disp_replaces = 0;
+// Held while a present's commands go to the display queue from another thread, and while that queue is replaced.
+static pthread_mutex_t mtl4_disp_commit_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic unsigned mtl4_queue_replaces = 0;
+static _Atomic unsigned mtl4_disp_replaces = 0;
 static u64 mtl4_mark_expected = 0;
 static u64 mtl4_mark_floor = 0;
 static u64 mtl4_probe_quiet_until_ns = 0;
@@ -128,8 +130,6 @@ static void mtl4_recovery_init(void) API_AVAILABLE(macos(26.0))
         memset(mtl4_probe_src.contents, 0, 32);
         make_resident(mtl4_probe_src);
     }
-    mtl4_probe_alloc = [device newCommandAllocator];
-    mtl4_probe_cb = [device newCommandBuffer];
 }
 
 static struct mtl4_trail_entry *mtl4_trail_begin(u64 serial)
@@ -229,24 +229,34 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
         diag->ev_target = last_serial;
         diag->ev_before = event ? event.signaledValue : 0ull;
         diag->ev_after = diag->ev_before;
-        diag->xev_target = mtl4_xval;
+        diag->xev_target = atomic_load_explicit(&mtl4_xval, memory_order_relaxed);
         diag->xev_before = mtl4_xev ? mtl4_xev.signaledValue : 0ull;
         diag->xev_after = diag->xev_before;
     }
-    if (!q || !mtl4_xev || !mtl4_mark_buf || !mtl4_probe_src || !mtl4_probe_alloc || !mtl4_probe_cb) {
+    if (!q || !mtl4_xev || !mtl4_mark_buf || !mtl4_probe_src) {
         return MTL4_PROBE_LATE;
     }
+    // Flush pending residency updates so probe buffers are guaranteed resident on `q`.
+    os_unfair_lock_lock(&residency_lock);
+    drain_pending_residency();
+    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+    os_unfair_lock_unlock(&residency_lock);
+
     u64 t0 = now_ns();
     u64 tok = ++mtl4_probe_seq;
     volatile u64 *dst = (volatile u64 *)mtl4_mark_buf.contents;
     ((u64 *)mtl4_probe_src.contents)[0] = tok;
     dst[dst_off / sizeof(u64)] = 0;
 
-    id<MTL4CommandAllocator> pa = (id<MTL4CommandAllocator>)mtl4_probe_alloc;
-    id<MTL4CommandBuffer> pcb = (id<MTL4CommandBuffer>)mtl4_probe_cb;
-    [pa reset];
+    // Allocate a fresh allocator + CB per probe so a timed-out probe still in flight
+    // on a hung queue never has its allocator reset out from under it.
+    id<MTL4CommandAllocator> pa = [device newCommandAllocator];
+    id<MTL4CommandBuffer> pcb = [device newCommandBuffer];
+    if (!pa || !pcb) {
+        if (diag) diag->probe_ms = (now_ns() - t0) / 1000000ull;
+        return MTL4_PROBE_LATE;
+    }
     [pcb beginCommandBufferWithAllocator:pa];
-    if (residency && detach_on()) [pcb useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> pce = [pcb computeCommandEncoder];
     if (!pce) {
         [pcb endCommandBuffer];
@@ -259,7 +269,11 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
 
     u64 v = ++mtl4_xval;
     if (diag) diag->xev_target = v;
-    [q commit:&pcb count:1];
+    MTL4CommitOptions *popts = [MTL4CommitOptions new];
+    [popts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)fb; (void)pa; (void)pcb;
+    }];
+    [q commit:&pcb count:1 options:popts];
     [q signalEvent:mtl4_xev value:v];
     [mtl4_xev waitUntilSignaledValue:v timeoutMS:2000];
     if (diag) {
@@ -305,8 +319,9 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
         if (mtl4_xev && mtl4_xval > 0) [new_q waitForEvent:mtl4_xev value:mtl4_xval];
     }
 
-    if (mtl4_queue && mtl4_retired_queues) {
-        [mtl4_retired_queues addObject:mtl4_queue];
+    if (mtl4_queue) {
+        if (residency && !detach_on()) [(id<MTL4CommandQueue>)mtl4_queue removeResidencySet:residency];
+        if (mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_queue];
     }
     mtl4_queue = new_q;
     uint32_t new_gen = atomic_fetch_add_explicit(&mtl4_queue_gen, 1, memory_order_acq_rel) + 1;
@@ -315,6 +330,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
     mtl4_need_queue_bar = 1;
+    mtl4_bootstrap_fence(new_q, nf);
     mtl4_last_on_m3 = 0;
     mtl4_mark_floor = last_serial;
     mtl4_mark_expected = 0;
@@ -352,10 +368,17 @@ static void mtl4_check_queue_health_locked(void) API_AVAILABLE(macos(26.0))
             mtl4_replace_queue_locked("access-revoked", last_serial, 1, 0);
         } else {
             enum mtl4_probe_result pr = mtl4_probe_queue_locked((id<MTL4CommandQueue>)mtl4_queue, 8, NULL);
-            if (pr == MTL4_PROBE_IGNORED) {
+            if (pr == MTL4_PROBE_RAN) {
+                fprintf(stderr, "winmac_metal: mtl4 timeout recovery probe ran cleanly; keeping active queue\n");
+                os_unfair_lock_lock(&mtl4_fault_lock);
+                mtl4_fault_count = 0;
+                os_unfair_lock_unlock(&mtl4_fault_lock);
+                mtl4_need_queue_bar = 1;
+            } else if (pr == MTL4_PROBE_IGNORED) {
                 mtl4_replace_queue_locked("timeout-ignored", last_serial, 0, 0);
             } else {
-                mtl4_replace_queue_locked("timeout-recovery", last_serial, 0, 0);
+                // Old queue is hung (failed to signal mtl4_xev); use fatal=1 so new_q does not wait on it.
+                mtl4_replace_queue_locked("timeout-hung", last_serial, 1, 0);
             }
         }
         return;
@@ -415,11 +438,17 @@ static void mtl4_check_disp_queue_health_locked(
     if (dp >= 2 && mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) {
         mtl4_xev.signaledValue = mtl4_xval;
     }
-    if (*disp_q_slot && mtl4_retired_queues) {
-        [mtl4_retired_queues addObject:*disp_q_slot];
+    // The main queue may wait for a present that the old display queue never ends: after a timeout too, where only the
+    // probe's signal of `mtl4_xev` freed it while the two shared that event.
+    if (mtl4_disp_ev && mtl4_disp_val > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = mtl4_disp_val;
+    pthread_mutex_lock(&mtl4_disp_commit_lock);
+    if (*disp_q_slot) {
+        if (residency && !detach_on()) [(id<MTL4CommandQueue>)*disp_q_slot removeResidencySet:residency];
+        if (mtl4_retired_queues) [mtl4_retired_queues addObject:*disp_q_slot];
     }
     *disp_q_slot = new_dq;
     uint32_t new_dgen = atomic_fetch_add_explicit(&mtl4_disp_gen, 1, memory_order_acq_rel) + 1;
+    pthread_mutex_unlock(&mtl4_disp_commit_lock);
     atomic_store_explicit(&mtl4_disp_recover_pending, 0, memory_order_release);
     *disp_fence_slot = new_df;
     *disp_fence_armed_ptr = 0;

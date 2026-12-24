@@ -445,7 +445,36 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
         out.extend(programs(&unpack(blob)?)?);
     }
+    code_edit(&mut out);
     Ok(out)
+}
+
+thread_local! {
+    /// Code words to replace in the programs this thread unpacks: old, new.
+    pub static CODE_EDITS: std::cell::RefCell<Vec<(Vec<u8>, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether they were made since it was last taken.
+    pub static CODE_EDITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes [`CODE_EDITS`] in the one program that has all the old words once each.
+fn code_edit(programs: &mut [NativeProgram]) {
+    CODE_EDITS.with_borrow(|edits| {
+        if edits.is_empty() {
+            return;
+        }
+        let once = |code: &[u8], old: &[u8]| {
+            let mut at = code.windows(old.len()).step_by(4).enumerate().filter(|(_, w)| *w == old).map(|(i, _)| i * 4);
+            at.next().filter(|_| at.next().is_none())
+        };
+        for p in programs {
+            let Some(places) = edits.iter().map(|(old, _)| once(&p.code, old)).collect::<Option<Vec<_>>>() else { continue };
+            for (at, (_, new)) in places.into_iter().zip(edits) {
+                p.code[at..at + new.len()].copy_from_slice(new);
+            }
+            CODE_EDITED.set(true);
+            return;
+        }
+    });
 }
 
 /// The compute program of an `ACCC` part, which a container carries in place
