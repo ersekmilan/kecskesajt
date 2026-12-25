@@ -1,0 +1,38 @@
+name: macOS release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build and test the Apple Silicon ZIP
+        run: tools/macos/package-release.sh "$GITHUB_REF_NAME"
+      - name: Publish the ZIP and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          zip="WinMac-$tag-macOS-arm64.zip"
+          gh release create "$tag" "target/release-assets/$zip" "target/release-assets/$zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "WinMac $tag for Apple Silicon" \
+            --generate-notes --notes "Download **$zip** and extract the whole folder. Open **START HERE.txt** before launching WinMac.app. Keep the app beside setup.sh.
+
+          Requires Apple Silicon, macOS 15 or later, 16 GB of memory, your own game files and Apple's Game Porting Toolkit. The launcher guides the first build, which needs about 15 GB of free space and an hour.
+
+          This build is ad-hoc signed and unnotarized. Read [Apple's guidance](https://support.apple.com/en-us/102445) before approving any security exception."

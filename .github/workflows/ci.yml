@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  workflow_call:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The checks that need neither Windows nor Wine. The full build and the GPU tests
+# run on a Mac (tools/macos/test-wine.sh); see DEVELOPING.md.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # The version pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Nothing from a game is ever committed (docs/asset-policy.md).
+      - name: Asset policy
+        run: cargo xtask policy
+      - name: xtask tests
+        run: cargo test -p xtask --locked
+      # Texture layouts and codecs, BCPack among them.
+      - name: Format tests
+        run: cargo test -p winmac-formats --lib --locked

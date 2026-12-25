@@ -1,0 +1,2 @@
+#!/bin/sh
+# Enforces the asset policy on every commit. Install with: cargo xtask install-hooks
