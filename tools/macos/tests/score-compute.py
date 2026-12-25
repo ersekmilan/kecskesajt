@@ -3,7 +3,9 @@ from pathlib import Path
 import runpy
 import unittest
 
-measure = runpy.run_path(str(Path(__file__).resolve().parents[1] / "score-compute.py"))["measure"]
+scorer = runpy.run_path(str(Path(__file__).resolve().parents[1] / "score-compute.py"))
+measure = scorer["measure"]
+render_sizes = scorer["render_sizes"]
 START = "winmac_metal: gpu times (5 s, 1 submits)"
 
 
@@ -13,6 +15,22 @@ def row(handle, ms, mixed, calls):
 
 
 class ComputeTests(unittest.TestCase):
+    def test_render_window_omits_exit_and_rejects_missing_rows(self):
+        sizes = "winmac_metal: render passes by size (5 s): "
+        a = sizes + "1120x624 4 passes 8 draws 7 ms; 1920x1080 2 passes 3 draws 5 ms;"
+        b = sizes + "1920x1080 3 passes 6 draws 4 ms;"
+        log = [START, a, START, b, START, sizes + "1x1 1 passes 1 draws 500 ms;"]
+        self.assertEqual([s.split() for s in render_sizes(log, 2, skip_last=1)], [
+            ["9.0", "5", "9", "2", "1920x1080"], ["7.0", "4", "8", "1", "1120x624"]])
+        for logs in ([START, a, START], [START, a]):
+            with self.assertRaises(ValueError):
+                list(render_sizes(logs, 2))
+
+    def test_acceleration_labels(self):
+        log = [START, row("0xacce11", 4, 0, 1), row("0xacce12", 3, 0, 1)]
+        self.assertEqual([s.split()[-1] for s in measure(log, 1, details=True)],
+                         ["metal_bottom_refit", "metal_top_build_or_refit"])
+
     def test_filter_and_ranking(self):
         log = [START, row("0xa", 200, 1, 20), row("0xa", 3, 0, 100), row("0xb", 5, 0, 2)]
         self.assertEqual(list(measure(log, 1))[0].split()[:4], ["203.0", "1.6917", "120", "1"])

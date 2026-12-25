@@ -679,6 +679,35 @@ Fixes that depend on the chip are marked by Apple GPU family (M1 is 7, M2 is 8, 
 
 More switches, and the problems they solve: [macos.md](macos.md).
 
+## Separating render passes and ray work on a drive
+
+Tested with synthetic reports only on Apple family 10 (M5 Pro). Keep the same
+output and internal resolution, upscaler, hardware rays, crowd, traffic, and
+`WINMAC_METALFX_FG=0`. Warm the same route before sampling. In a separate
+diagnostic run use `WINMAC_METAL_GPU_TIMES=2`, `WINMAC_METAL_GPU_TIMES_ROWS=600`
+and `WINMAC_PROGRAM_NAMES=1`. Capture at least seven complete five-second
+reports including at least six driving windows before the exit window. For
+example, when only the final report covers shutdown, run
+
+```sh
+python3 tools/macos/score-compute.py --reports 6 --skip-last 1 --details --render-sizes drive.log
+```
+
+The classic queue can split bottom refits and top builds/refits at level 2.
+The combined acceleration row can include several kinds of work on other
+paths. Size rows group reported render passes by target dimensions. The
+bridge logs at most twelve sizes per report, so missing rows are unknown.
+Sizes alone do not identify shaders. GPU durations can overlap. Do not sum
+these rows with CPU waits or use the profiling run to judge FPS.
+
+Choose a repeated expensive pass on the same route before trying a GPU
+change. Keep ray count, output, render scale and quality fixed. Compare
+images in motion, memory, errors and frame tails without timing instrumentation
+before adopting it. For CPU trials start with both `WINMAC_MIP_LAYOUT_REUSE`
+and `WINMAC_METAL_RT_PLACE_REUSE` at 0 and enable only one per run.
+The synthetic refit benchmark is `refit_scratch_timing` in the GPU crate's
+Windows tests. It times CPU placement including the input copy, not ray traversal.
+
 ## Metal frame pacing diagnostics
 
 To isolate scenery that appears late on approach, compare the launcher's
