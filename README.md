@@ -224,6 +224,9 @@ Restart after changing a switch and compare the same warm scene with frame gener
   It estimates work from changed byte ranges. The extra planning can cost more than it saves.
 - For periodic CPU spikes, try `WINMAC_METAL_TYPED_SWEEP=1`. This spreads typed buffer view
   cleanup over 30 frames. A memory governor request still visits every shard immediately.
+- For repeated mip layouts, try `WINMAC_MIP_LAYOUT_REUSE=1`. It saves CPU work on the storage
+  thread and keeps one small layout per shifted shape. Tested on Apple family 10 (M5 Pro) only,
+  using synthetic inputs. It does not change draw distance or the texture budget.
 
 ### Coloured speckles on water, and fringes on edges in dark scenes
 

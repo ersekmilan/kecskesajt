@@ -498,8 +498,7 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    let shape = mipcard::handle_shape(&r.key, first);
+fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), shape: Option<Arc<Shape>>) {
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -537,9 +536,17 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    mipcard::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
+fn reuse_layouts() -> bool {
+    static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REUSE.get_or_init(|| crate::switch::on("WINMAC_MIP_LAYOUT_REUSE"))
+}
+
+/// The full layout is independent of the first resident level. A first level outside it
+/// has no shape and brings no levels, just as in the two-lookup path.
+fn initial_shape(key: &[u32; 14], first: u32, reuse: bool) -> (Option<Arc<Shape>>, u32) {
+    let shape = mipcard::handle_shape(key, if reuse { first } else { 0 });
+    let end = shape.as_ref().map_or(first, |s| s.layout().desc.mips.max(first));
+    (if reuse { shape } else { None }, end)
 }
 
 /// A handle for `range`, with a host texture of its levels being filled: the
@@ -565,9 +572,11 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    let reuse = reuse_layouts();
+    let (prepared, end) = initial_shape(&key, range.first, reuse);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        let shape = if reuse { prepared } else { mipcard::handle_shape(&key, range.first) };
+        open_change(&mut m.store, &mut record, range.first, (range.first, end), shape);
         insert(m, record)
     })
 }
@@ -630,7 +639,8 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let shape = mipcard::handle_shape(&r.key, first);
+        open_change(&mut m.store, r, first, (first, before.max(first)), shape);
     });
 }
 
@@ -925,7 +935,22 @@ pub fn landed(into: Destination, ok: bool) {
         Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
         Check(Box<Check>, Image),
     }
-    type Image = Option<(Option<winmac_formats::texture::Layout>, u32)>;
+    // Keep the old calculation under the handles lock in the control run. With reuse,
+    // carry only the level out and initialize the shared layout on the storage worker.
+    enum Image {
+        Full,
+        Fresh(Option<winmac_formats::texture::Layout>, u32),
+        Shared(u32),
+    }
+    let read_image = |shifted: bool, key: &[u32; 14], first: u32| {
+        if !shifted || first == 0 {
+            Image::Full
+        } else if reuse_layouts() {
+            Image::Shared(first)
+        } else {
+            Image::Fresh(shifted_layout(key, first), first)
+        }
+    };
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -975,7 +1000,7 @@ pub fn landed(into: Destination, ok: bool) {
             if b.failed {
                 return None;
             }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
+            let image = read_image(check.shifted, &check.key, check.first);
             return Some((b, Work::Check(check, image)));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
@@ -984,7 +1009,7 @@ pub fn landed(into: Destination, ok: bool) {
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
+            let image = read_image(r.range.shifted, &r.key, c.first);
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
@@ -994,32 +1019,37 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
-    let shifted_image = |image: Image| match image {
-        Some((Some(layout), first)) => Some((layout, first)),
-        Some((None, first)) => {
+    fn shifted_image<'a>(
+        handle: u64, image: &'a Image, shape: &'a Shape,
+    ) -> Option<(&'a winmac_formats::texture::Layout, u32)> {
+        let (layout, first) = match image {
+            Image::Full => return None,
+            Image::Fresh(layout, first) => (layout.as_ref(), *first),
+            Image::Shared(first) => (shape.shifted_layout(), *first),
+        };
+        if layout.is_none() {
             premise(PLACE, || {
                 format!(
                     "the layout library knows no console layout of handle {handle:#x}'s description shifted to level \
                      {first}: its read is detiled by the full one"
                 )
             });
-            None
         }
-        None => None,
-    };
+        layout.map(|layout| (layout, first))
+    }
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
-            let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let image = shifted_image(handle, &image, &check.shape);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image, DETILED_BYTES, true);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let image = shifted_image(handle, &image, &shape);
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image, DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
         }
     };
@@ -1105,7 +1135,7 @@ fn piece_hash(bytes: &[u8]) -> u64 {
 /// `first`, as the title shifts it (`desc_rewrite_texture_srv_mip_range`
 /// The width and the height shifted right by `first`, `first`
 /// levels fewer).
-fn shifted_layout(key: &[u32; 14], first: u32) -> Option<winmac_formats::texture::Layout> {
+pub(crate) fn shifted_layout(key: &[u32; 14], first: u32) -> Option<winmac_formats::texture::Layout> {
     let mut k = *key;
     let width = ((u64::from(k[5]) << 32) | u64::from(k[4])) >> (first & 0x3F);
     k[4] = width as u32;
@@ -1180,13 +1210,13 @@ fn detile(
     offset: u64,
     bytes: &[u8],
     cpu: bool,
-    image: Option<&(winmac_formats::texture::Layout, u32)>,
+    image: Option<(&winmac_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
 ) -> Detiled {
     let mut d = Detiled { upload: None, done: Vec::new(), misplaced: false, cpu: Vec::new(), hashes: Vec::new() };
     let (layout, shift) = match image {
-        Some((layout, shift)) => (layout, *shift),
+        Some((layout, shift)) => (layout, shift),
         None => (shape.layout(), 0),
     };
     let three_d = layout.desc.dimension == winmac_formats::texture::Dimension::Tex3d;
@@ -2224,6 +2254,72 @@ mod tests {
     /// description gives it.
     fn desc() -> [u32; 14] {
         [3, 0, 0, 0, 256, 0, 256, 1 | 9 << 16, 71, 1, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn reused_layouts_match_fresh_shapes_and_shifted_reads() {
+        for key in [desc(), [0; 14]] {
+            for first in 0..=10 {
+                let (_, old_end) = initial_shape(&key, first, false);
+                let (prepared, end) = initial_shape(&key, first, true);
+                assert_eq!(old_end, end);
+                let fresh = mipcard::handle_shape(&key, first);
+                assert_eq!(fresh.is_some(), prepared.is_some());
+                let Some(shape) = prepared else { continue };
+                assert!(Arc::ptr_eq(&shape, &fresh.unwrap()));
+                if first == 0 { continue }
+                let layout = shifted_layout(&key, first);
+                assert_eq!(shape.shifted_layout(), layout.as_ref());
+                std::thread::scope(|scope| {
+                    let other = scope.spawn(|| shape.shifted_layout());
+                    assert_eq!(other.join().unwrap().map(std::ptr::from_ref), shape.shifted_layout().map(std::ptr::from_ref));
+                });
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shifted_cube_reads_keep_slice_order_and_bytes() {
+        let mut key = desc();
+        key[7] = 6 | 9 << 16;
+        let first = 2;
+        let shape = mipcard::handle_shape(&key, first).unwrap();
+        let hosted = Hosted::for_handle(&shape).unwrap();
+        let layout = shifted_layout(&key, first).unwrap();
+        let bytes: Vec<u8> = (0..layout.size).map(|i| (i ^ (i >> 13)) as u8).collect();
+        let read = |l: &winmac_formats::texture::Layout| {
+            detile(&shape, &hosted, (first, 9), 0, &bytes, false, Some((l, first)), DETILED_BYTES, true)
+        };
+        let fresh = read(&layout);
+        let reused = read(shape.shifted_layout().unwrap());
+        assert!(!fresh.misplaced && !reused.misplaced);
+        assert_eq!(fresh.done.len(), 6 * 7);
+        assert_eq!(fresh.done, reused.done);
+        assert_eq!(fresh.hashes, reused.hashes);
+    }
+
+    #[test]
+    #[ignore = "timing, use --release --ignored --nocapture"]
+    fn mip_layout_timing() {
+        use std::hint::black_box;
+        const N: u32 = 100_000;
+        for reuse in [false, true, false, true] {
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                let key = black_box(desc());
+                let first = i % 6 + 1;
+                let (prepared, end) = initial_shape(&key, first, reuse);
+                black_box(end);
+                if reuse {
+                    black_box(prepared.unwrap().shifted_layout());
+                } else {
+                    black_box(mipcard::handle_shape(&key, first));
+                    black_box(shifted_layout(&key, first));
+                }
+            }
+            eprintln!("shifted mip preparation reuse={reuse}: {:?} per handle", start.elapsed() / N);
+        }
     }
 
     /// The op queue is one for the process: the tests that take from it run one at a time.

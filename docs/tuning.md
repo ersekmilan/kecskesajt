@@ -463,6 +463,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_GLASS_LIMIT` | off | Experimental highlight control for one static glass mesh/pixel pair. Try `0.25`. RGB peaks above half the limit roll off toward it, with alpha unchanged. Values outside `0.0001` to `64` disable it. Other glass, including vehicle windows, is unaffected. |
 | `WINMAC_SHADOW_26` | off | Set to `1` to share samples between adjacent pixels of the supported density shadow blur (a 256×256 or 512×512 source into a 256×256 target). After three consecutive texture size or mip mismatches, that axis uses the original shader directly for 60 eligible dispatches before retrying. |
 | `WINMAC_EXCHANGE_28` | off | On macOS 26+, set to `1` with `WINMAC_EXCHANGE_DXIL` pointing to the [locally generated HairOnly variant](frame-replay.md#haironly-simd-exchange). The bridge verifies both shader digests and falls back to the original on incompatible inputs. |
+| `WINMAC_MIP_LAYOUT_REUSE` | off | Apple family 10, CPU microbenchmark on M5 Pro only. Reuse the shape lookup on new handles and compute a shifted layout once outside the shared handles lock. Same texture identity, read checks, fallback and upload order. Compare null views by wait length, CPU time and frame tails. |
 | `WINMAC_MIP_BANDS` | off | `1` splits large streamed 2D mip levels across the storage thread and up to three helpers. |
 | `WINMAC_DEPTH_TWIN_POOL` | off | `1` pools up to 64 released writable depth twin planes for reuse across matching shapes/formats, draining the pool under memory pressure in `evict_unused`. Applies to Apple families 7–10; measured together with `WINMAC_METAL_EVICT_IDLE_WRAPS=1` in isolated interleaved A/B vs `main` (Metal 3, ARM64): on Apple family 9 (M4 Max 64 GB), `>100 ms` 3.5 → 0.0, `worst_max` 246 → 100 ms, `p95/p99` 28.1/29.3 → 27.8/28.6 ms, FPS 39.0 → 39.2; on Apple family 10 (M5 Air 16 GB, thermally soaked), neutral median FPS (15.1 → 15.1; `r2` 14.0 → 14.9, `r1` noisy after retry). Apple families 7 and 8 untested. |
 | `WINMAC_METAL_EVICT_IDLE_WRAPS` | off | `1` unwires cold, untouched, unexposed owned Metal wraps under governor pressure and re-wraps them transparently on demand via `UNWIRED_WRAPS`. Applies to Apple families 7–10; measured together with `WINMAC_DEPTH_TWIN_POOL=1` on Apple family 9 (M4 Max 64 GB) and Apple family 10 (M5 Air 16 GB); Apple families 7 and 8 untested. |
@@ -678,6 +679,20 @@ Fixes that depend on the chip are marked by Apple GPU family (M1 is 7, M2 is 8, 
 More switches, and the problems they solve: [macos.md](macos.md).
 
 ## Metal frame pacing diagnostics
+
+To isolate scenery that appears late on approach, compare the launcher's
+`WINMAC_DRAW_SCALE=0.7` with `1` (the title's own distance). Leave crowd and
+traffic unchanged. Keeping more scenery in view can cost CPU and GPU time.
+A one-frame disappearance at a fixed camera is a different test. Leave
+`WINMAC_WAIT_FOR_CULL` off for the distance test.
+
+For mip preparation, compare `WINMAC_MIP_LAYOUT_REUSE=0` and `1` after
+fixing draw distance. A synthetic shifted BC1 handle measures layout lookup
+and construction only, excluding storage, detiling and GPU execution:
+`cargo test --release -p winmac-gpu --lib mip_layout_timing -- --ignored --nocapture`.
+The kept texture store still uses the explicit `WINMAC_KEPT_MIPS_MB` limit or
+1/24 of the governor target clamped to 128–512 MiB (128 MiB without a target),
+reduced by the amount over target. No change to the device budget.
 
 For the two experimental scheduling switches, set `WINMAC_METALFX_FG=0` and
 `WINMAC_METAL_STATS=1` in every run. Keep the runtime, resolution, ray mode,

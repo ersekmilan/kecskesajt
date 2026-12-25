@@ -77,11 +77,17 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<Layout> {
 /// description's console layout, which says where a read's levels lie.
 pub(crate) struct Shape {
     layout: Layout,
+    // At most one immutable shifted layout per existing (description, first) pair.
+    shifted: OnceLock<Option<Box<Layout>>>,
     key: [u32; 14],
     first: u32,
 }
 
 impl Shape {
+    pub(crate) fn shifted_layout(&self) -> Option<&Layout> {
+        self.shifted.get_or_init(|| crate::mips::shifted_layout(&self.key, self.first).map(Box::new)).as_deref()
+    }
+
     pub(crate) fn layout(&self) -> &Layout {
         &self.layout
     }
@@ -101,7 +107,7 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
         .entry((*key, first))
         .or_insert_with(|| {
             let layout = placed_layout(key)?;
-            (first < layout.desc.mips).then(|| Arc::new(Shape { layout, key: *key, first }))
+            (first < layout.desc.mips).then(|| Arc::new(Shape { layout, shifted: OnceLock::new(), key: *key, first }))
         })
         .clone()
 }
