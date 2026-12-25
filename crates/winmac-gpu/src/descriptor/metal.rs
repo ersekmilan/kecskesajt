@@ -3473,7 +3473,7 @@ impl Drop for TypedView {
 /// Sharded by wrap instance id: typed buffer views keyed by `wrap_id` ->
 /// `(buffer handle, offset in it, texels, Metal format) -> Arc<TypedView>`.
 /// Keying by `wrap_id` makes [`wrap_gone`] O(1) instead of scanning the shard.
-const TYPED_SHARDS: usize = 16;
+const TYPED_SHARDS: usize = crate::metal::typed_sweep::SHARDS;
 type TypedKey = (Handle, u64, u64, u64);
 type TypedMap = HashMap<u64, HashMap<TypedKey, Arc<TypedView>>>;
 static TYPED: [RwLock<Option<TypedMap>>; TYPED_SHARDS] = [const { RwLock::new(None) }; TYPED_SHARDS];
@@ -4335,10 +4335,11 @@ fn typed_view(
 }
 
 /// Evicts cold, unreferenced [`TypedView`]s (`Arc::strong_count == 1`, idle
-/// for at least [`TYPED_IDLE_FRAMES`]) across all [`TYPED`] shards so dynamic
-/// typed buffer views on long-lived wraps do not accumulate indefinitely.
-pub(crate) fn evict_unused_typed(frame: u64) {
-    for shard in &TYPED {
+/// for at least [`TYPED_IDLE_FRAMES`]) in the selected [`TYPED`] shards.
+pub(crate) fn evict_unused_typed(frame: u64, mut mask: u16) {
+    while mask != 0 {
+        let shard = &TYPED[mask.trailing_zeros() as usize];
+        mask &= mask - 1;
         let mut evicted: Vec<Arc<TypedView>> = Vec::new();
         {
             let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
@@ -6116,7 +6117,13 @@ mod tests {
 
         // At frame 80: `cold` (age 70, unreferenced) is evicted; `held` (strong_count 2)
         // and `recent` (age 30) stay.
-        evict_unused_typed(80);
+        let bit = 1u16 << ((wrap_id as usize) & (TYPED_SHARDS - 1));
+        evict_unused_typed(80, !bit);
+        {
+            let guard = typed_shard(wrap_id).read().unwrap();
+            assert!(guard.as_ref().unwrap()[&wrap_id].contains_key(&k_cold));
+        }
+        evict_unused_typed(80, bit);
         {
             let guard = typed_shard(wrap_id).read().unwrap();
             let by_wrap = guard.as_ref().unwrap().get(&wrap_id).unwrap();
@@ -6128,7 +6135,7 @@ mod tests {
         // Drop the external reference and advance past `TYPED_IDLE_FRAMES`:
         // both remaining views evict and the empty `wrap_id` map is pruned.
         drop(held_ref);
-        evict_unused_typed(120);
+        evict_unused_typed(120, u16::MAX);
         let guard = typed_shard(wrap_id).read().unwrap();
         assert!(guard.as_ref().is_none_or(|m| !m.contains_key(&wrap_id)));
     }

@@ -2241,9 +2241,19 @@ fn reap_batch(
     if (run_evict_tex || for_target) && latest_frame > 0 {
         super::texture::evict_unused(latest_frame);
     }
-    if (run_evict_typed || for_target) && latest_frame > 0 {
-        crate::descriptor::metal::evict_unused_typed(latest_frame);
-        evict_cold_unexposed_wraps(latest_frame);
+    if latest_frame > 0 {
+        static SPREAD: OnceLock<bool> = OnceLock::new();
+        let spread = *SPREAD.get_or_init(|| crate::switch::on("WINMAC_METAL_TYPED_SWEEP"));
+        // Honour governor requests immediately. If it throttles requests, keep
+        // the original periodic full pass while still over budget.
+        let pressure = for_target || (spread && run_evict_typed && super::governor::over() > 0);
+        let mask = super::typed_sweep::due(presents, spread, run_evict_typed, pressure);
+        if mask != 0 {
+            crate::descriptor::metal::evict_unused_typed(latest_frame, mask);
+        }
+        if run_evict_typed || for_target {
+            evict_cold_unexposed_wraps(latest_frame);
+        }
     }
     let Some(m) = super::metal() else { return };
     let done = m.completed();

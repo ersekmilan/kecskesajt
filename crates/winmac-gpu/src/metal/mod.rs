@@ -27,6 +27,8 @@ pub(crate) mod queue;
 pub(crate) mod rt;
 #[cfg(windows)]
 pub(crate) mod stream;
+#[cfg(any(windows, test))]
+pub(crate) mod typed_sweep;
 #[cfg(windows)]
 pub(crate) mod texture;
 // `WINMAC_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.

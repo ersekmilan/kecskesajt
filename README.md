@@ -222,6 +222,8 @@ Restart after changing a switch and compare the same warm scene with frame gener
 
 - For uneven texture preparation during streaming, try `WINMAC_METAL_DIRTY_BALANCE=1`.
   It estimates work from changed byte ranges. The extra planning can cost more than it saves.
+- For periodic CPU spikes, try `WINMAC_METAL_TYPED_SWEEP=1`. This spreads typed buffer view
+  cleanup over 30 frames. A memory governor request still visits every shard immediately.
 
 ### Coloured speckles on water, and fringes on edges in dark scenes
 
