@@ -106,6 +106,9 @@ impl Pool {
         for i in 1..threads.max(1) {
             let shared = shared.clone();
             let started = std::thread::Builder::new().name(format!("winmac-heap-sync-{i}")).spawn(move || {
+                if crate::metal::on() {
+                    crate::metal::bridge::promote_frame_thread("heap");
+                }
                 let mut state = shared.state();
                 // The round this thread last worked in: its indices are all
                 // taken, so it is not entered again while it stays open.

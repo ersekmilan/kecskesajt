@@ -152,11 +152,11 @@ bridge_needs_build() {
   shift
   local input
   [[ -s $dll && -s $so ]] || return 0
-  [[ $dir != target/metal || -s $arm64 ]] || return 0
+  [[ -s $arm64 ]] || return 0
   for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
                tools/metal/bridge/*.h tools/metal/bridge/msc-worker.c \
                tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h "$@"; do
-    [[ $input -nt $so || $input -nt $dll || ( $dir == target/metal && $input -nt $arm64 ) ]] && return 0
+    [[ $input -nt $so || $input -nt $dll || $input -nt $arm64 ]] && return 0
   done
   return 1
 }

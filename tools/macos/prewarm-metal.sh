@@ -44,3 +44,8 @@ fi
 grep -Fq 'Shader pack scan skipped (previously processed).' "$log" && exit 0
 grep -Eq '^containers +[1-9][0-9]* in .*: ([1-9][0-9]* already cached|[0-9]+ already cached, [1-9][0-9]* translated)' "$log" ||
     { echo "No usable shader entries reported for $pack" >&2; exit 1; }
+# No Metal device, or a library of another version: every pipeline fails, and that is no finished preparation (#664).
+if grep -Eq '^metal +0 graphics IR warmed, 0 compute PSOs built, 0 compute cached, [1-9][0-9]* failed' "$log"; then
+    echo "No Metal pipeline could be prepared for $pack" >&2
+    exit 1
+fi

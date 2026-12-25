@@ -561,6 +561,11 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
 }
 
+/// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
+pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    metal::bridge::memory_writable(at, len)
+}
+
 #[cfg(test)]
 mod read_file_tests {
     #[test]

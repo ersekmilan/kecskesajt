@@ -85,6 +85,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
+        Target::DetailDistance => crate::population::draw_scale().unwrap_or(1.0).to_string(),
         Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
         Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
         Target::ScreenEffect(e) => env(screen_effect_env(e))?,
@@ -189,6 +190,7 @@ fn ours(target: Target, value: Option<f64>) {
             TITLE_DIRTY.store(true, Ordering::Release);
             winmac_gpu::frame::set_cap(fps);
         }
+        Target::DetailDistance => crate::population::ask_detail(value.map(|v| v as f32)),
         Target::FirstPerson => {
             let on = match number {
                 Some(v) => v != 0,
@@ -285,6 +287,7 @@ fn ours_status(target: Target) -> String {
             (fps, 0) => format!("{fps} frames a second (given to the title at its next settings check)."),
             (fps, own) => format!("{fps} frames a second (the title's own: {own})."),
         },
+        Target::DetailDistance => "A part of the title's own distance; changes at once.".to_owned(),
         Target::FirstPerson => if crate::firstperson::on() {
             "On (press F7 to toggle).".to_owned()
         } else {

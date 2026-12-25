@@ -961,6 +961,7 @@ fn workers() {
         let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
             let wider = std::env::var("WINMAC_PACKET_WINDOW").as_deref() == Ok("1");
             let Some(m) = super::metal() else { return };
+            super::bridge::promote_frame_thread("submit");
             let mut scratch = Vec::new();
             loop {
                 let job = {
@@ -1146,6 +1147,7 @@ fn workers() {
         });
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            super::bridge::promote_frame_thread("completion");
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());

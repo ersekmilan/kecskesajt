@@ -91,6 +91,7 @@ final class Session: ObservableObject {
 
     var arm64Installed: Bool { Settings.arm64Installed(root: root) }
     var arm64CrossArch: Bool { Settings.arm64CrossArchInstalled(root: root) }
+    var arm64Outdated: Bool { Settings.arm64WineOutdated(root: root) }
 
     var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : checks.contains { !$0.1 } }
 

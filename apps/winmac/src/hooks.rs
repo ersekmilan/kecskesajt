@@ -276,11 +276,11 @@ pub fn population(base: usize) {
     );
 }
 
-/// `WINMAC_DRAW_SCALE`: holds the title's world detail distance scale at the title's own value times the
-/// switch (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
+/// `WINMAC_DRAW_SCALE` and F10's "Object detail distance": holds the title's world detail distance scale at the
+/// title's own value times the one asked for (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
 /// it, and only where that code is what the table names; no title code is changed. Call before the title runs.
 pub fn draw_scale(base: usize) {
-    let Some(scale) = winmac_hle::population::draw_scale() else { return };
+    let scale = winmac_hle::population::draw_scale().unwrap_or(1.0);
     let Some(store) = winmac_game::hooks::hooks().detail_scale.as_ref() else {
         tracing::warn!("hook: none in the table (the world detail scale): WINMAC_DRAW_SCALE does nothing");
         return;
@@ -293,7 +293,7 @@ pub fn draw_scale(base: usize) {
     };
     // SAFETY: the f32 global the title's own start-up code stores, in the image mapped for the process's life.
     unsafe { winmac_hle::population::hold_detail(base + at, scale) };
-    println!("draw distance  the world detail scale is held at {scale} of the title's own (WINMAC_DRAW_SCALE)");
+    println!("draw distance  the world detail scale starts at {scale} of the title's own (WINMAC_DRAW_SCALE; F10 changes it)");
 }
 
 static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);

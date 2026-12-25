@@ -213,7 +213,7 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # with its lock held, and the frame waits: 46 ms on average for 256 MiB, 8 for 64, 4 for 32 (Apple family 10, 24 GB
   # M5 Pro, the same 7 minutes over the map each; longest wait 57, 25 and 16 ms). Other families are not measured.
   # The 16gb set has 64: on a 16 GB M5 Air 32 cut the waits too, and ran slower (18.2 against 15.6 fps, two rounds).
-  if [ "${WINMAC_SET:-}" = 16gb ]; then d WINMAC_METAL_BUF_HEAP_MB 64; else d WINMAC_METAL_BUF_HEAP_MB 32; fi
+  # The default is set below, where the GPU's family is known (family 9 keeps 256).
   # Title commits of 64 MiB or more are wrapped as 32 MiB steps made resident only once used, so memory the title
   # commits and never writes is not wired (wired memory 15.9 -> 14.3 GiB, far fewer memory-pressure warnings). 0 turns it off.
   d WINMAC_METAL_LAZY_RESIDENCY 1
@@ -333,8 +333,18 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
   # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved
   # work 40,000 times on Apple family 10 (M5 Pro): locks 27 times over 50 ms, 362 at most; atomics never over 7, the
-  # same picture. Family 9 not measured; families 7 and 8 keep the locks. 0 turns it off.
-  if [ "${fg_family:-0}" -ge 1009 ] 2> /dev/null; then d WINMAC_NATIVE_ATOMICS 1; fi
+  # same picture. Families 7 and 8 keep the locks, and family 9 does again (next paragraph). 0 turns it off.
+  if [ "${fg_family:-0}" -ge 1010 ] 2> /dev/null; then d WINMAC_NATIVE_ATOMICS 1; fi
+  # Apple family 9 (M3, M4) goes back to what v0.1.15 had for three switches measured on family 10 only. With v0.1.16's
+  # values the Metal 4 queue reported GPU hangs there (iogpu=3) and whole Macs froze (#663: M3 Pro, M4 Pro; #241: M4 Max).
+  # On the M4 Max the same save gave 29 GPU errors in 2.8 minutes with alias visibility on and none in 3.2 with it off,
+  # both with the locks and 256 MiB heaps; with all three as in v0.1.16 the title ended after 12 s. One run each, and the
+  # cause is not known: an M3 Max had no error in four runs with alias visibility alone added to v0.1.15 (#562). Without
+  # it far scenery can blink, as in v0.1.15 (WINMAC_WAIT_FOR_CULL=1). Each value set by hand still wins.
+  if [ "$fg_family" = 1009 ]; then d WINMAC_MTL4_ALIAS_VISIBILITY 0; fi
+  if [ "${WINMAC_SET:-}" = 16gb ]; then d WINMAC_METAL_BUF_HEAP_MB 64
+  elif [ "$fg_family" = 1009 ]; then d WINMAC_METAL_BUF_HEAP_MB 256
+  else d WINMAC_METAL_BUF_HEAP_MB 32; fi
   # The translator's shorter 16-bit float roundings, the same bits as its default ones. Measured on Apple family 10
   # only (24 GB M5 Pro, 18 Dec 2026: hardware rays, FSR 4 Lite, 1920x1080, Balanced, frame generation off): GPU time
   # 30.4 -> 27.6 ms a frame standing still and 43.9 -> 41.2 ms looking at a crowd, no GPU error. On for every family
@@ -441,7 +451,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # 2026, 16-core M5 Pro, 1728x1080 to 2915x1822: 0.5 to 0.6 ms a frame, 0.5 to 1.1 ms with frame generation, which scales
   # twice as many pictures); linear elsewhere, one read a pixel as nearest has. A picture as large as its place on the
   # screen is drawn as it is. nearest gives the old picture.
-  if [ "$fg_family" = 1010 ]; then d WINMAC_METAL_PRESENT_FILTER metalfx; else d WINMAC_METAL_PRESENT_FILTER linear; fi
+  # Not on an M6, which reports family 10 as well: with FSR 4 on the Metal 4 queue it stood still for 4 s again and again
+  # (19 times in 8.5 minutes over three runs), and never in 21 minutes with nearest or linear (#517, one 16 GB M6).
+  case "$fg_family $(sysctl -n machdep.cpu.brand_string 2> /dev/null)" in
+    "1010 Apple M6"*) d WINMAC_METAL_PRESENT_FILTER linear ;;
+    1010\ *) d WINMAC_METAL_PRESENT_FILTER metalfx ;;
+    *) d WINMAC_METAL_PRESENT_FILTER linear ;;
+  esac
   # Left off: WINMAC_WATCH_TAKE_MANY, WINMAC_WATCH_BATCHES, WINMAC_METAL_UNMAP_BATCH and WINMAC_METAL_PUMP_WRAP_CACHE
   # (no frame rate gained, three times the write faults) and WINMAC_WATCH_READ_AHEAD (it opened no block ahead).
   # A copy that names a mip level WINMAC_METAL_TEX_MIP_DROP left out goes on with the texture made again whole, where the

@@ -689,6 +689,31 @@ const STEP_PAGES: u32 = (STEP / PAGE) as u32;
 /// to the system ([`tick`]).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// mac: how many empty steps stay committed instead of going back to the system after [`IDLE`]
+/// (`WINMAC_ARENA_KEEP` in MB; unset or `0` none). For a drive that gives steps back and commits them again within
+/// seconds: a commit can hold the allocating thread for tens of milliseconds. It costs that much memory.
+fn keep_steps() -> usize {
+    static STEPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEPS.get_or_init(|| {
+        let mb: usize = std::env::var("WINMAC_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let steps = mb.min(1 << 20).saturating_mul(1 << 20) / STEP;
+        if steps > 0 {
+            tracing::info!("streamed memory: up to {steps} empty steps ({mb} MB) stay committed (WINMAC_ARENA_KEEP)");
+        }
+        steps
+    })
+}
+
+/// The steps to give back: `idle` holds when each due one was left empty, `empty` counts all empty committed ones. The
+/// longest idle go first, and `keep` empty ones stay.
+fn past_kept(mut idle: Vec<(std::time::Instant, usize)>, empty: usize, keep: usize) -> Vec<usize> {
+    if keep > 0 {
+        idle.sort_unstable();
+        idle.truncate(empty.saturating_sub(keep));
+    }
+    idle.into_iter().map(|(_, step)| step).collect()
+}
+
 /// mac: a step of the arena: its pages handed out (or resting), whether it
 /// is committed, and since when it has had none handed out.
 #[derive(Clone, Copy, Default)]
@@ -916,11 +941,14 @@ impl State {
     /// Metal unwrap outside the pager lock.
     fn collect_reap(&mut self, before: std::time::Instant) -> (Vec<(usize, usize, usize)>, fn(usize, usize) -> bool) {
         let mut due = Vec::new();
-        for step in 0..self.steps.len() {
-            let s = self.steps[step];
-            if !(s.committed && !s.decommitting && s.live == 0 && s.idle.is_some_and(|since| since <= before)) {
-                continue;
-            }
+        let empty = |s: &Step| s.committed && !s.decommitting && s.live == 0;
+        let idle = (0..self.steps.len())
+            .filter(|&step| empty(&self.steps[step]))
+            .filter_map(|step| Some((self.steps[step].idle.filter(|&since| since <= before)?, step)))
+            .collect();
+        let keep = keep_steps();
+        let standing = if keep > 0 { self.steps.iter().filter(|s| empty(s)).count() } else { 0 };
+        for step in past_kept(idle, standing, keep) {
             self.steps[step].decommitting = true;
             self.steps[step].idle = None;
             IDLE_STEPS.fetch_sub(1, Relaxed);

@@ -1198,8 +1198,12 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             break;
         }
         let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        let entry = if user_address(context.Rip) {
+            // SAFETY: looks up the function table entry covering `Rip`, if any.
+            unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) }
+        } else {
+            null_mut()
+        };
         if entry.is_null() {
             // SAFETY: `rsp` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };
@@ -1229,6 +1233,14 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+/// Whether `address` can be code of this process. A stack word taken for a
+/// return address can be anything, and the arm64 ntdll's lookup indexes its
+/// map of EC pages (`RtlIsEcCode`) with it unchecked: a word past the user
+/// range faulted there, and the stack dump of a stall ended the title.
+fn user_address(address: u64) -> bool {
+    (0x1_0000..0x7fff_ffff_0000).contains(&address)
 }
 
 /// Whether the frame register the function at `entry` unwinds through, if
@@ -1349,6 +1361,31 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_words_past_the_user_range_are_not_looked_up() {
+        // Words the stack dump took for return addresses in runs it ended.
+        for word in [0, u64::MAX, 0xfffe_10b0_fffd_cdb0, 0x6_d703_0007_bad0, 0x7fff_ffff_0000] {
+            assert!(!user_address(word), "{word:#x}");
+        }
+        for address in [0x1_4000_1000, 0x6fd5_3e70_0000, 0x7fff_fffe_ffff] {
+            assert!(user_address(address), "{address:#x}");
+        }
+    }
+
+    #[test]
+    fn a_stack_of_garbage_is_walked_without_a_fault() {
+        let words = [u64::MAX, 0xfffe_10b0_fffd_cdb0, 0x6_d703_0007_bad0, 0x362d_84e3_2dc2_1300, 0x8c48_1638_0000];
+        let low = words.as_ptr() as usize;
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = 0x99_8987_45f4_9fd0;
+        context.Rsp = low as u64;
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(context, low, low + size_of_val(&words), &mut frames);
+        assert_eq!(frames[0], 0x99_8987_45f4_9fd0);
+        assert_eq!(frames[1..], words);
+    }
 
     #[test]
     fn skip_lists_take_hex_rvas() {

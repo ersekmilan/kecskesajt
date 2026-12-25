@@ -127,6 +127,21 @@ HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
     sh "$fixture/tools/macos/winmac.sh" --version
 test ! -f "$fixture/arm64-signing.log"
 
+# A sound driver older than the level fix is warned of, and the start goes on; a current one says nothing.
+sound_start() {
+    HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
+        WINE= WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=0 WINMAC_GPU= WINMAC_SET= \
+        SIGNING_LOG="$fixture/arm64-signing.log" \
+        sh "$fixture/tools/macos/winmac.sh" --version 2>&1
+}
+sound_driver="$arm64_prefix/lib/wine/aarch64-unix/winecoreaudio.so"
+echo WINMAC_AUDIO_CUSHION_MS > "$sound_driver"
+out=$(sound_start) || { echo "an outdated sound driver stopped the start" >&2; exit 1; }
+printf '%s\n' "$out" | grep -q 'out of date.*setup-arm64.sh' || { echo "no warning of an outdated sound driver" >&2; exit 1; }
+echo WINMAC_AUDIO_LEVEL >> "$sound_driver"
+out=$(sound_start)
+if printf '%s\n' "$out" | grep -q 'out of date'; then echo "a current sound driver was called outdated" >&2; exit 1; fi
+
 # SDK < 13.0 vs os_set_custom_x18_abi_enabled fail-fast guards.
 cat > "$fixture/bin/nm" <<'NM'
 #!/bin/sh

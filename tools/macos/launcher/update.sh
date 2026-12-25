@@ -74,17 +74,19 @@ fi
 retire=()
 stage_bridge() {
     local bridge=$1 arch helper="$1/x86_64-unix/dualsense-volume"
-    for arch in x86_64-unix x86_64-windows; do
+    for arch in x86_64-unix x86_64-windows arm64-unix; do
         mkdir -p "$backup/$bridge/$arch" "$bridge/$arch"
     done
-    paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll")
+    # arm64-unix holds the library of the native shader preparation, which has to be of the same version (#664).
+    paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll"
+            "$bridge/arm64-unix/winmac_metal.dylib")
     if [[ -x $stage/$helper ]]; then paths+=("$helper"); else retire+=("$helper"); fi
 }
 if [[ -d target/metal ]]; then
     [[ ! -L target && ! -L target/metal ]] || fail "Update the linked Metal bridge manually."
     mkdir "$stage/target"
     for bridge in target/metal target/metal-speaker-trial; do
-        if [[ -L $bridge || -L $bridge/x86_64-unix || -L $bridge/x86_64-windows ]]; then
+        if [[ -L $bridge || -L $bridge/x86_64-unix || -L $bridge/x86_64-windows || -L $bridge/arm64-unix ]]; then
             [[ $bridge != target/metal ]] || fail "Update the linked Metal bridge manually."
             echo "Update the linked DualSense speaker bridge manually." >&2
             continue
@@ -98,7 +100,8 @@ if [[ -d target/metal ]]; then
         else
             echo "The optional DualSense speaker bridge failed to build. Run Setup to retry." >&2
             retire+=("$bridge/gpu-family" "$bridge/x86_64-unix/dualsense-volume"
-                     "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll")
+                     "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll"
+                     "$bridge/arm64-unix/winmac_metal.dylib")
         fi
     done
 fi
@@ -111,7 +114,7 @@ if [[ ! -L target && ! -L target/metal-fsr4 && -f target/metal-fsr4/fsr4-root &&
     [[ $noted != /* ]] || fsr=$noted
 fi
 if [[ ! -L target && ! -L target/metal-fsr4 &&
-      ! -L target/metal-fsr4/x86_64-unix && ! -L target/metal-fsr4/x86_64-windows &&
+      ! -L target/metal-fsr4/x86_64-unix && ! -L target/metal-fsr4/x86_64-windows && ! -L target/metal-fsr4/arm64-unix &&
       -s target/metal-fsr4/x86_64-windows/winmac_metal.dll && -d $fsr/src ]]; then
     mkdir -p "$stage/target"
     if (cd "$stage" && WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 sh tools/macos/metal-bridge.sh target/metal-fsr4 \
@@ -123,7 +126,8 @@ if [[ ! -L target && ! -L target/metal-fsr4 &&
 fi
 # The optional Native ARM64 Metal bridge, where it is installed: rebuilt from the new sources if llvm-mingw is present.
 if [[ -s target/metal-arm64/aarch64-windows/winmac_metal.dll && ! -L target/metal-arm64 &&
-      ! -L target/metal-arm64/aarch64-unix && ! -L target/metal-arm64/aarch64-windows ]]; then
+      ! -L target/metal-arm64/aarch64-unix && ! -L target/metal-arm64/aarch64-windows &&
+      ! -L target/metal-arm64/arm64-unix ]]; then
     arm64_cc=""
     for cand in "$PWD"/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang \
                 "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"; do
@@ -132,22 +136,24 @@ if [[ -s target/metal-arm64/aarch64-windows/winmac_metal.dll && ! -L target/meta
     if [[ -n $arm64_cc ]]; then
         mkdir -p "$stage/target"
         if (cd "$stage" && WINMAC_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh target/metal-arm64 "$arm64_cc") >/dev/null 2>&1; then
-            mkdir -p "$backup/target/metal-arm64/aarch64-unix" "$backup/target/metal-arm64/aarch64-windows" \
-                     target/metal-arm64/aarch64-unix target/metal-arm64/aarch64-windows
-            paths+=(target/metal-arm64/aarch64-unix/winmac_metal.so target/metal-arm64/aarch64-windows/winmac_metal.dll)
+            mkdir -p "$backup"/target/metal-arm64/{aarch64-unix,aarch64-windows,arm64-unix} \
+                     target/metal-arm64/{aarch64-unix,aarch64-windows,arm64-unix}
+            paths+=(target/metal-arm64/aarch64-unix/winmac_metal.so target/metal-arm64/aarch64-windows/winmac_metal.dll
+                    target/metal-arm64/arm64-unix/winmac_metal.dylib)
         else
             echo "The ARM64 Metal bridge was not rebuilt. Re-run ARM64 setup from System." >&2
         fi
     fi
     if [[ -s target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll && -d $fsr/src && -n $arm64_cc &&
           ! -L target/metal-arm64-fsr4 && ! -L target/metal-arm64-fsr4/aarch64-unix &&
-          ! -L target/metal-arm64-fsr4/aarch64-windows ]]; then
+          ! -L target/metal-arm64-fsr4/aarch64-windows && ! -L target/metal-arm64-fsr4/arm64-unix ]]; then
         mkdir -p "$stage/target"
         if (cd "$stage" && WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 \
                 sh tools/macos/metal-bridge.sh target/metal-arm64-fsr4 "$arm64_cc") >/dev/null 2>&1; then
-            mkdir -p "$backup/target/metal-arm64-fsr4/aarch64-unix" "$backup/target/metal-arm64-fsr4/aarch64-windows" \
-                     target/metal-arm64-fsr4/aarch64-unix target/metal-arm64-fsr4/aarch64-windows
-            paths+=(target/metal-arm64-fsr4/aarch64-unix/winmac_metal.so target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll)
+            mkdir -p "$backup"/target/metal-arm64-fsr4/{aarch64-unix,aarch64-windows,arm64-unix} \
+                     target/metal-arm64-fsr4/{aarch64-unix,aarch64-windows,arm64-unix}
+            paths+=(target/metal-arm64-fsr4/aarch64-unix/winmac_metal.so target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll
+                    target/metal-arm64-fsr4/arm64-unix/winmac_metal.dylib)
         else
             echo "The ARM64 FSR 4 bridge was not rebuilt. Install FSR 4 again from System." >&2
         fi

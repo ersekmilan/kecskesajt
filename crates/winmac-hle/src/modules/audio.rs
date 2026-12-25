@@ -36,6 +36,8 @@ pub mod capture;
 pub(crate) mod silent;
 #[cfg(windows)]
 pub(crate) mod steady;
+#[cfg(windows)]
+pub mod patience;
 
 // The APU heap.
 

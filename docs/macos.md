@@ -762,7 +762,7 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 
 `./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver) and `winemac.so` (the Mac driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/winecoreaudio.drv/coreaudio.c` and `dlls/winemac.drv/window.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
-`tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, below).
+`tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, `WINMAC_WINE_GAME_MODE=1`, below).
 
 ## D3DMetal: differences and workarounds
 
@@ -1082,6 +1082,7 @@ All of these are off by default and only log; they change nothing else.
 | `WINMAC_STEP_OVER=pool` | Steps over the title's "no free element" traps: an `int3` followed by `xor r, r`, the shape of a full fixed-size pool's allocator, whose caller then gets the NULL it already checks for. The measured title hits one (the instance lists' pool) about 20 minutes into the opening when frames take seconds. A list of hex offsets also works. |
 | `WINMAC_WINE_ADDR=1` | Keeps WinMac's own large mappings away from the addresses Wine searches for thread stacks (see "`ntdll-skip-host-mappings.patch`"). |
 | `WINMAC_WINE_XBOX_BLE=1` | A build-time switch for `setup.sh` / `tools/macos/build-crossover-wine.sh`: adds `tools/macos/patches-optional/winebus-xbox-ble.patch`, which lists the Xbox One S and Elite 2 Bluetooth LE product IDs (`0x0b20`, `0x0b22`) as Xbox gamepads in winebus, for a controller that connects but gives the title no input. Rebuilds winebus; not tested against a Wine source tree. To drop it again, remove `target/crossover` and run setup without the switch. |
+| `WINMAC_WINE_GAME_MODE=1` | A build-time switch as above: adds `tools/macos/patches-optional/ntdll-game-bundle.patch`, which starts Wine's processes from an app bundle that names a game, so that macOS can turn Game Mode on while the title is full screen. `WINMAC_GAME_MODE=0` goes back to the plain loader for one run. Rosetta only: the native ARM64 loader is signed by others and stays as it is. Adapted from earlier GPL-3.0-or-later projects (see NOTICE); on an M5 Pro (Apple family 10) no change in frame rate; not measured on other families. macOS keeps a shader cache of its own for the bundle, so the first start with it can stand still for several seconds as the world loads (7.7 s on the M5 Pro). To drop it again, remove `target/crossover` and run setup without the switch. |
 
 ### Windows and sound
 

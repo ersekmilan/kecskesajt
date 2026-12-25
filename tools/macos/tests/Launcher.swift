@@ -743,6 +743,8 @@ struct LauncherTests {
         precondition(settings.runtimeHint(arm64Installed: false, crossArch: false).contains("System → Native ARM64 Wine"))
         precondition(settings.runtimeHint(arm64Installed: true, crossArch: false).contains("FEX-darwin"))
         precondition(settings.runtimeHint(arm64Installed: true, crossArch: true).contains("CrossArchitecture.framework"))
+        precondition(settings.runtimeHint(arm64Installed: true, crossArch: true, outdated: true).contains("out of date"))
+        precondition(!settings.runtimeHint(arm64Installed: false, crossArch: false, outdated: true).contains("out of date"))
 
         // Detection of installed ARM64 Wine, CrossArchitecture.framework, stale bridge, and setup process env.
         let arm64Cache = temp.appendingPathComponent("arm64-cache")
@@ -771,6 +773,13 @@ struct LauncherTests {
             try Data().write(to: f)
         }
         precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
+        // A Wine from before the sound fix is told by its driver; with no driver to look at, nothing is said.
+        let soundDriver = arm64Wine.appendingPathComponent("lib/wine/aarch64-unix/winecoreaudio.so")
+        precondition(!Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
+        try Data("\0WINMAC_AUDIO_CUSHION_MS\0".utf8).write(to: soundDriver)
+        precondition(Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
+        try Data("\0WINMAC_AUDIO_CUSHION_MS\0WINMAC_AUDIO_LEVEL\0".utf8).write(to: soundDriver)
+        precondition(!Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
         let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)

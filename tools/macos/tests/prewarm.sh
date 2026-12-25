@@ -64,6 +64,10 @@ case "$RESULT" in
     metal_cold)
         echo "test: 4 of 10 containers (40%), 2 s; all files so far: 4 cached, 0 translated, 0 refused; metal: 2 IR, 2 compute"
         echo 'containers   10 in 2.5 s: 10 already cached, 0 translated, 0 refused' ;;
+    metal_none|metal_some)
+        n=0; if [[ $RESULT == metal_some ]]; then n=3; fi
+        echo 'containers   10 in 0.5 s: 10 already cached, 0 translated, 0 refused'
+        echo "metal        $n graphics IR warmed, 0 compute PSOs built, 0 compute cached, 7 failed" ;;
 esac
 NATIVE
 chmod +x fake-native
@@ -76,3 +80,8 @@ for i in {1..30}; do
     sleep 0.1
 done
 [[ $(cat target/shown) == metal_cold ]]
+
+# Every pipeline failed: not a finished preparation. A few that fail are.
+native() { WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh "" ./fake-native "Test Pack" 4; }
+if RESULT=metal_none native; then echo "A preparation without one pipeline passed" >&2; exit 1; fi
+RESULT=metal_some native

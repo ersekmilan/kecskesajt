@@ -316,6 +316,42 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
+/// Puts `stub` in a page of its own near `target` and writes a jump to it over the instructions `old` there, traps
+/// over the rest: for a site the stub leaves by jumps of its own, so nothing comes back behind the jump. On an
+/// error the code is as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions that no branch from outside enters but at the
+/// first; `stub` may run in their place and never returns there; no thread is executing those bytes.
+pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    if old.len() < 5 {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > PAGE {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let page = near_data(target, PAGE)?;
+    let jump = i32::try_from(page as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(page))?;
+    // SAFETY: a fresh page of ours, filled before anything jumps to it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), page as *mut u8, stub.len());
+        let mut before = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut before) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        FlushInstructionCache(GetCurrentProcess(), page as *const _, stub.len());
+    }
+    let mut new = vec![0xcc; old.len()];
+    new[0] = 0xe9;
+    new[1..5].copy_from_slice(&jump.to_le_bytes());
+    // SAFETY: the caller's promise.
+    unsafe { patch(target, old, &new) }
+}
+
 /// Puts `stub` (position-independent code that ends in `ret` and leaves
 /// every register the title's code at `target` still needs) in a page of
 /// ours near `target` and writes a call to it over the instructions `old`

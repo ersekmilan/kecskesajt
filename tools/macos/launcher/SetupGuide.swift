@@ -219,6 +219,7 @@ struct SetupGuide: View {
     @ViewBuilder var arm64: some View {
         let installed = s.arm64Installed
         let crossArch = s.arm64CrossArch
+        let outdated = installed && s.arm64Outdated
         let supported = Settings.arm64Supported
         let activeGptk = s.arm64Dmg ?? s.dmg ?? prerequisites?.autoGptk
         let activeLoader = s.arm64Loader ?? prerequisites?.autoLoader
@@ -229,7 +230,7 @@ struct SetupGuide: View {
                 Text("Optional · macOS 27+").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed {
-                    Button("Reinstall") { confirmARM64 = true }.disabled(s.running)
+                    Button(outdated ? "Update" : "Reinstall") { confirmARM64 = true }.disabled(s.running)
                 } else if arm64Skipped && supported {
                     Button("Install") { arm64Skipped = false }.disabled(s.running)
                 }
@@ -240,6 +241,9 @@ struct SetupGuide: View {
             } else if s.settingUp {
                 Button("View progress") { showSession() }.buttonStyle(.link)
             } else if installed {
+                if outdated {
+                    row("Out of date: its sound can start to stutter while you play. Update takes a few minutes, up to 20.", false)
+                }
                 if crossArch {
                     row("Installed with Apple CrossArchitecture.framework. Choose Native ARM64 (CrossArch) under Performance → Wine runtime.", true)
                 } else {

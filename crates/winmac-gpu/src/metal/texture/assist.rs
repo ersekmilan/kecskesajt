@@ -26,6 +26,7 @@ impl Helpers {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("upload {index}"))
+            .start_handler(|_| crate::metal::bridge::promote_frame_thread("upload"))
             .build()?;
         Ok(Self {
             pool,

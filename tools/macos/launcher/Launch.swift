@@ -450,7 +450,11 @@ struct Settings: Codable {
         }
     }
 
-    func runtimeHint(arm64Installed: Bool, crossArch: Bool) -> String {
+    /// Under the runtime's picker, for a Wine that `arm64WineOutdated` finds; the System page has its own line.
+    static let arm64OutdatedHint = "Your Native ARM64 Wine is out of date, and its sound can start to stutter while you play. Update it on System → Native ARM64 Wine."
+
+    func runtimeHint(arm64Installed: Bool, crossArch: Bool, outdated: Bool = false) -> String {
+        if arm64Installed && outdated { return Self.arm64OutdatedHint }
         if arm64Installed && crossArch {
             return "Rosetta 2 is the default. Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin."
         }
@@ -804,6 +808,15 @@ struct Settings: Codable {
         return fm.fileExists(atPath: dir.appendingPathComponent("lib/external/CrossArchitecture.framework").path)
             && fm.fileExists(atPath: dir.appendingPathComponent("lib/wine/aarch64-unix/libcrossarchitecture.so").path)
             && fm.fileExists(atPath: dir.appendingPathComponent("lib/wine/aarch64-windows/libcrossarchitecture.dll").path)
+    }
+
+    /// Whether the installed Native ARM64 Wine is older than the fix for sound that stutters after a busy moment
+    /// (patches-wine12/coreaudio-z-timer-and-level.patch), by its sound driver, as winmac.sh looks at it.
+    static func arm64WineOutdated(root: URL, cache: URL = arm64Cache) -> Bool {
+        guard let dir = arm64WineDir(root: root, cache: cache),
+              let driver = try? Data(contentsOf: dir.appendingPathComponent("lib/wine/aarch64-unix/winecoreaudio.so"),
+                                     options: .mappedIfSafe) else { return false }
+        return driver.range(of: Data("WINMAC_AUDIO_LEVEL".utf8)) == nil
     }
 
     /// The optional Native ARM64 Wine install (System page): runs tools/macos/setup-arm64.sh.

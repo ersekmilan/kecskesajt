@@ -434,6 +434,17 @@ pub fn run(
     Ok(())
 }
 
+/// What a completion marker holds. Up to v0.1.16 it was `ok`, also where no Metal device was made and every pipeline had
+/// failed (#664): those markers count no more.
+#[cfg(any(windows, target_os = "macos"))]
+const WARM_DONE: &[u8] = b"ok 2";
+
+/// Whether the Metal stage of a warm-up did anything: with failures only (no device, a library of another version) the
+/// pack is not done, and the next start tries again. Single programs that fail do so every time and do not count.
+fn metal_stage_ran(done: usize, failed: usize) -> bool {
+    done > 0 || failed == 0
+}
+
 /// The cache folder already identifies the translator. Include the pack
 /// revision and runtime variants so switching settings can warm another set.
 #[cfg(any(windows, target_os = "macos"))]
@@ -515,7 +526,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         }
         _ => None,
     };
-    if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(b"ok")) {
+    if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(WARM_DONE)) {
         println!("Shader pack scan skipped (previously processed). Metal pipelines are built during play.");
         return Ok(());
     }
@@ -703,18 +714,20 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             println!("  skipped    {count:>5}  {reason} (e.g. {sample})");
         }
     }
+    let mut metal_ran = true;
     if warm_metal {
         winmac_gpu::pipeline::save_pipeline_cache();
         let [ir_warmed, cs_built, cs_cached, metal_failed] = metal_counts.map(AtomicUsize::into_inner);
         println!(
             "metal        {ir_warmed} graphics IR warmed, {cs_built} compute PSOs built, {cs_cached} compute cached, {metal_failed} failed"
         );
+        metal_ran = metal_stage_ran(ir_warmed + cs_built + cs_cached, metal_failed);
         if let Some(summary) = winmac_gpu::pipeline::metal_archive_summary() {
             println!("metal_archive {summary}");
         }
     }
-    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
-        std::fs::write(path, b"ok")?;
+    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0 && metal_ran) {
+        std::fs::write(path, WARM_DONE)?;
     }
     if pipelines {
         crate::prebuild::run(&paths, threads, false)?;
@@ -1274,6 +1287,16 @@ fn thread_count(jobs: Option<usize>) -> usize {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod warm_tests {
+    #[test]
+    fn a_metal_stage_of_failures_only_is_not_done() {
+        assert!(!super::metal_stage_ran(0, 25_693));
+        assert!(super::metal_stage_ran(23_012, 3));
+        assert!(super::metal_stage_ran(0, 0));
+    }
 }
 
 #[cfg(all(test, windows))]

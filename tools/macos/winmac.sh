@@ -128,6 +128,11 @@ else
         echo "native ARM64 Wine loader at $arm64_app is not validly signed: run tools/macos/setup-arm64.sh first (or unset WINMAC_WINE_ARM64 to run with Rosetta 2)" >&2
         exit 1
     fi
+    # A Wine from before 20 Dec 2026 lacks coreaudio-z-timer-and-level.patch: after a busy moment its sound stutters until
+    # the title is closed. The app says so too (Launch.swift, arm64WineOutdated).
+    if [ -f "$arm64_unix/winecoreaudio.so" ] && ! grep -a -q 'WINMAC_AUDIO_LEVEL' "$arm64_unix/winecoreaudio.so"; then
+        echo "winmac.sh: this native ARM64 Wine is out of date, and its sound can start to stutter while you play. To update it, run tools/macos/setup-arm64.sh (in WinMac.app: System, Native ARM64 Wine, Update)." >&2
+    fi
     if [ -f "$arm64_unix/ntdll.so" ] && ! grep -a -q 'winmac-legacy-x18' "$arm64_unix/ntdll.so" &&
         nm -u "$arm64_unix/ntdll.so" 2> /dev/null | grep -q '_os_set_custom_x18_abi_enabled'; then
         for loader in "$WINE" "$arm64_app/Contents/MacOS/wine"; do
@@ -189,6 +194,8 @@ ensure_native_prebuilder() {
         _dylib="$ROOT/target/metal/arm64-unix/winmac_metal.dylib"
     fi
     [ -f "$_dylib" ] || return 1
+    # A library older than its bridge refuses every pipeline: made again here, or Wine prepares.
+    sh "$ROOT/tools/macos/native-bridge.sh" "$_dylib" || return 1
     if [ -z "${WINMAC_MSC_LIB:-}" ]; then
         _msc="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
         [ -f "$_msc" ] && export WINMAC_MSC_LIB="$_msc"

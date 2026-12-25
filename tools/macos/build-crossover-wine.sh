@@ -20,6 +20,9 @@ PATCHES=("${0:A:h}"/patches/*.patch(N))
 # the game no input. It changes the stamp, so setup.sh rebuilds winebus; a Wine
 # source tree already patched with it needs `rm -rf target/crossover` to drop it.
 [[ ${WINMAC_WINE_XBOX_BLE:-0} == 1 ]] && PATCHES+=("${0:A:h}"/patches-optional/winebus-xbox-ble.patch)
+# Off by default too: WINMAC_WINE_GAME_MODE=1 runs each Wine process from an app bundle that names a game, so that macOS
+# can turn Game Mode on in full screen (`WINMAC_GAME_MODE=0` then goes back for a run). To drop it, as above.
+[[ ${WINMAC_WINE_GAME_MODE:-0} == 1 ]] && PATCHES+=("${0:A:h}"/patches-optional/ntdll-game-bundle.patch)
 # Include SDL2 so setup.sh upgrades Wine installs built without it.
 stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi

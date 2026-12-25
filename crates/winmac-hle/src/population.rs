@@ -186,57 +186,74 @@ pub fn traffic_asked() -> bool {
     STATE.traffic_asked.load(Ordering::Acquire)
 }
 
-/// What `WINMAC_DRAW_SCALE` asks for; `None` unset, out of range or 1.
+/// What `WINMAC_DRAW_SCALE` asks for; `None` unset or out of range.
 pub fn draw_scale() -> Option<f32> {
-    switch("WINMAC_DRAW_SCALE", DRAW_SCALE_RANGE.0, DRAW_SCALE_RANGE.1).filter(|&s| s != 1.0)
+    switch("WINMAC_DRAW_SCALE", DRAW_SCALE_RANGE.0, DRAW_SCALE_RANGE.1)
 }
 
-/// The hold of the title's world detail distance scale at the title's own value times
-/// `scale`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The scale the settings menu asks for (its bits; 0: what `WINMAC_DRAW_SCALE` says).
+static DETAIL_ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for a world detail distance of `scale` times the title's own, at once where the hold runs
+/// ([`hold_detail`]); `None` goes back to `WINMAC_DRAW_SCALE`.
+pub fn ask_detail(scale: Option<f32>) {
+    let scale = scale.filter(|s| (DRAW_SCALE_RANGE.0..=DRAW_SCALE_RANGE.1).contains(s));
+    DETAIL_ASKED.store(scale.map_or(0, f32::to_bits), Ordering::Release);
+}
+
+/// The scale held now, given what `WINMAC_DRAW_SCALE` says.
+fn detail_scale(launched: f32) -> f32 {
+    match DETAIL_ASKED.load(Ordering::Acquire) {
+        0 => launched,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// The hold of the title's world detail distance scale at the title's own value times a scale
+/// that may change.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DetailHold {
-    scale: f32,
     /// The title's own value, once it stored one.
     own: Option<f32>,
+    /// What the hold wrote last, if it wrote.
+    wrote: Option<f32>,
 }
 
 impl DetailHold {
-    pub fn new(scale: f32) -> Self {
-        Self { scale, own: None }
-    }
-
     /// One look: `found` is the global's value, the answer what to write over it, if anything.
     /// A value that is not what the hold wrote is the title's: a usable one (finite, above 0)
     /// becomes the title's own; any other (the 0 a later start-up step stores) is replaced
-    /// from the last own value, and left while there is none.
-    pub fn look(&mut self, found: f32) -> Option<f32> {
-        let held = self.own.map(|own| own * self.scale);
-        if held.is_some_and(|h| h.to_bits() == found.to_bits()) {
-            return None;
-        }
-        if found.is_finite() && found > 0.0 {
+    /// from the last own value, and left while there is none. At a scale of 1 nothing of the
+    /// title's is written over, only an earlier value of the hold's.
+    pub fn look(&mut self, found: f32, scale: f32) -> Option<f32> {
+        let ours = self.wrote.is_some_and(|w| w.to_bits() == found.to_bits());
+        if !ours && found.is_finite() && found > 0.0 {
             self.own = Some(found);
         }
-        let want = self.own? * self.scale;
+        if scale == 1.0 && !ours {
+            return None;
+        }
+        let want = self.own? * scale;
+        self.wrote = Some(want);
         (want.to_bits() != found.to_bits()).then_some(want)
     }
 }
 
 /// Holds the `f32` at `at` (the title's world detail distance scale, in the mapped image) at
-/// the title's own value times `scale` for the rest of the run, from a thread that looks
-/// sixty times a second.
+/// the title's own value times `launched`, or what the settings menu asks for in its place
+/// ([`ask_detail`]), for the rest of the run, from a thread that looks sixty times a second.
 ///
 /// # Safety
 /// `at` is a readable and writable, aligned `f32` of the title's that lives as long as the
 /// process.
-pub unsafe fn hold_detail(at: usize, scale: f32) {
+pub unsafe fn hold_detail(at: usize, launched: f32) {
     let spawned = std::thread::Builder::new().name("winmac-detail".into()).spawn(move || {
-        let mut hold = DetailHold::new(scale);
+        let mut hold = DetailHold::default();
         let mut said = 0u32;
         loop {
             // SAFETY: the caller's global; read and written as the 32 bits the title stores.
             let found = f32::from_bits(unsafe { (at as *const u32).read_volatile() });
-            if let Some(want) = hold.look(found) {
+            if let Some(want) = hold.look(found, detail_scale(launched)) {
                 // SAFETY: as above.
                 unsafe { (at as *mut u32).write_volatile(want.to_bits()) };
                 if said < 16 {
@@ -248,7 +265,7 @@ pub unsafe fn hold_detail(at: usize, scale: f32) {
         }
     });
     if let Err(e) = spawned {
-        tracing::warn!("draw distance: the hold's thread did not start ({e}): WINMAC_DRAW_SCALE does nothing");
+        tracing::warn!("draw distance: the hold's thread did not start ({e}): WINMAC_DRAW_SCALE and the menu's distance do nothing");
     }
 }
 
@@ -314,17 +331,30 @@ mod tests {
 
     #[test]
     fn the_hold_follows_the_titles_own_value() {
-        let mut h = DetailHold::new(0.5);
+        let mut h = DetailHold::default();
         // Nothing of the title's yet: a 0 is left.
-        assert_eq!(h.look(0.0), None);
+        assert_eq!(h.look(0.0, 0.5), None);
         // The title stores 1: held at half of it, and not written again.
-        assert_eq!(h.look(1.0), Some(0.5));
-        assert_eq!(h.look(0.5), None);
+        assert_eq!(h.look(1.0, 0.5), Some(0.5));
+        assert_eq!(h.look(0.5, 0.5), None);
         // The title stores 1 again, then a 0: both replaced.
-        assert_eq!(h.look(1.0), Some(0.5));
-        assert_eq!(h.look(0.0), Some(0.5));
+        assert_eq!(h.look(1.0, 0.5), Some(0.5));
+        assert_eq!(h.look(0.0, 0.5), Some(0.5));
         // Another value of the title's own is followed.
-        assert_eq!(h.look(2.0), Some(1.0));
-        assert_eq!(h.look(1.0), None);
+        assert_eq!(h.look(2.0, 0.5), Some(1.0));
+        assert_eq!(h.look(1.0, 0.5), None);
+    }
+
+    #[test]
+    fn the_hold_follows_a_scale_changed_in_the_menu() {
+        let mut h = DetailHold::default();
+        // At 1 the title's values are left alone, a 0 too.
+        assert_eq!((h.look(1.0, 1.0), h.look(0.0, 1.0)), (None, None));
+        assert_eq!(h.look(1.0, 0.7), Some(0.7));
+        assert_eq!(h.look(0.7, 0.7), None);
+        // Another scale is of the title's own value, not of what the hold wrote.
+        assert_eq!(h.look(0.7, 1.5), Some(1.5));
+        assert_eq!(h.look(1.5, 1.0), Some(1.0));
+        assert_eq!(h.look(1.0, 1.0), None);
     }
 }
