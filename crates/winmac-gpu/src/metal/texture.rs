@@ -1630,6 +1630,18 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             buckets[best].push(idx);
             loads[best] = loads[best].saturating_add(weight);
         }
+        // Both worker pools emit buckets in order. Only adjust their boundaries.
+        static BALANCE: OnceLock<bool> = OnceLock::new();
+        if work.len() > workers
+            && *BALANCE.get_or_init(|| crate::switch::on("WINMAC_METAL_DIRTY_BALANCE"))
+            && work.iter().any(|dw| dw.tracked && dw.tried && !(dw.copy.is_empty() && dw.zero.is_empty()))
+        {
+            super::dirty_balance::rebalance(&mut buckets, |i| {
+                let dw = &work[i];
+                let full = dw.tex.layout.as_ref().map_or(dw.tex.est_bytes, |layout| layout.size);
+                super::dirty_balance::estimate(full, dw.tracked, dw.tried, &dw.copy, &dw.zero)
+            });
+        }
         let encode = |jobs: &[DirtyWork], bucket: &[usize]| {
             let mut cmds = Vec::new();
             let mut batch = StagingBatch::default();

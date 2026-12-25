@@ -8,6 +8,8 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 pub(crate) mod bridge;
+#[cfg(any(windows, test))]
+mod dirty_balance;
 pub(crate) mod format;
 #[cfg(windows)]
 pub(crate) mod governor;

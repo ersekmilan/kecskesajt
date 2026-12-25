@@ -215,6 +215,14 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Experimental frame pacing switches
+
+Apple families 7–10. These experiments are off by default. No in-game measurements yet.
+Restart after changing a switch and compare the same warm scene with frame generation off.
+
+- For uneven texture preparation during streaming, try `WINMAC_METAL_DIRTY_BALANCE=1`.
+  It estimates work from changed byte ranges. The extra planning can cost more than it saves.
+
 ### Coloured speckles on water, and fringes on edges in dark scenes
 
 **Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.
