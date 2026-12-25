@@ -227,6 +227,9 @@ Restart after changing a switch and compare the same warm scene with frame gener
 - For repeated mip layouts, try `WINMAC_MIP_LAYOUT_REUSE=1`. It saves CPU work on the storage
   thread and keeps one small layout per shifted shape. Tested on Apple family 10 (M5 Pro) only,
   using synthetic inputs. It does not change draw distance or the texture budget.
+- With hardware rays, `WINMAC_METAL_RT_PLACE_REUSE=1` reuses CPU scratch for matching
+  top-level instances. Measured on Apple family 10 (M5 Pro) only with synthetic lists.
+  This keeps the refit schedule, ray count and output resolution unchanged.
 
 ### Coloured speckles on water, and fringes on edges in dark scenes
 

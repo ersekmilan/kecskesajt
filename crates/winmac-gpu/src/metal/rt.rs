@@ -904,22 +904,25 @@ impl std::hash::Hasher for Mix {
 type Mixed<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Mix>>;
 
 /// Old instances under a key, those of one key as a chain in their order: the first by key, and each one's next.
-struct Chains<K> {
-    first: Mixed<K, u32>,
+#[derive(Default)]
+struct Chains {
+    first: Mixed<u64, u32>,
     next: Vec<u32>,
 }
 
-impl<K: std::hash::Hash + Eq> Chains<K> {
-    fn new(n: usize, keys: impl DoubleEndedIterator<Item = (usize, K)>) -> Self {
-        let mut c = Chains { first: Mixed::with_capacity_and_hasher(n, Default::default()), next: vec![NONE; n] };
+impl Chains {
+    fn reset(&mut self, n: usize, keys: impl DoubleEndedIterator<Item = (usize, u64)>) {
+        self.first.clear();
+        self.first.reserve(n);
+        self.next.resize(n, NONE);
+        // Only links reachable from the new heads are ever read. Overwrite every such link.
         for (k, key) in keys.rev() {
-            c.next[k] = c.first.insert(key, k as u32).unwrap_or(NONE);
+            self.next[k] = self.first.insert(key, k as u32).unwrap_or(NONE);
         }
-        c
     }
 
     /// Takes the nearest under `key` out of its chain, by `distance`, if one is under `within`; the first one under `enough` will do.
-    fn take(&mut self, key: K, within: f32, enough: f32, distance: impl Fn(usize) -> f32) -> Option<usize> {
+    fn take(&mut self, key: u64, within: f32, enough: f32, distance: impl Fn(usize) -> f32) -> Option<usize> {
         let first = self.first.get_mut(&key)?;
         let (mut before, mut at, mut best) = (NONE, *first, (within, NONE, NONE));
         while at != NONE && best.0 > enough {
@@ -939,17 +942,55 @@ impl<K: std::hash::Hash + Eq> Chains<K> {
     }
 }
 
+/// Scratch holds only CPU indices, level keys and deltas, never a reference to a structure or buffer.
+/// The caller always owns the returned positions and free places, including across in-flight submissions.
+#[derive(Default)]
+struct PlaceScratch {
+    chains: Chains,
+    moves: [Vec<f32>; 3],
+    taken: Vec<bool>,
+    left: Vec<usize>,
+    new: Vec<usize>,
+}
+
 /// [`lay_out`] for a refit: fills in the places of `list`; every place's position now, and the free ones. None: too much is new.
 fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
+    static REUSE: OnceLock<bool> = OnceLock::new();
+    let reuse = *REUSE.get_or_init(|| crate::switch::on("WINMAC_METAL_RT_PLACE_REUSE"));
+    place_with(then, list, room, reuse)
+}
+
+fn place_with(then: &Places, list: &mut [Placed3], room: usize, reuse: bool) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
+    thread_local! {
+        static SCRATCH: RefCell<PlaceScratch> = RefCell::default();
+    }
+    // Bound the per-thread high-water mark. Nested calls and thread teardown take the local path.
+    if reuse && room <= 4096 && then.list.len() <= room && list.len() <= room
+        && let Ok(Some(result)) = SCRATCH.try_with(|slot| {
+            let mut scratch = slot.try_borrow_mut().ok()?;
+            Some(match_places(then, list, room, &mut scratch, true))
+        })
+    {
+        return result;
+    }
+    match_places(then, list, room, &mut PlaceScratch::default(), false)
+}
+
+fn match_places(
+    then: &Places, list: &mut [Placed3], room: usize, scratch: &mut PlaceScratch, reuse: bool,
+) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
+    let PlaceScratch { chains, moves, taken, left, new } = scratch;
     let old = &then.list;
     let had = |k: &usize| old[*k].2 != NONE;
     // Positions are the camera's: all that stands still moves by the same each frame. That is the middle of how far those
     // moved whose bottom level only they had. It does the tree no harm, the whole of it moves.
-    let mut lone: Mixed<u64, u32> = Mixed::with_capacity_and_hasher(old.len(), Default::default());
+    let lone = &mut chains.first;
+    lone.clear();
+    lone.reserve(old.len());
     for k in (0..old.len()).filter(had) {
         lone.entry(old[k].0).and_modify(|v| *v = NONE).or_insert(k as u32);
     }
-    let mut moves: [Vec<f32>; 3] = Default::default();
+    moves.iter_mut().for_each(Vec::clear);
     for e in list.iter().filter(|e| e.2 != NONE) {
         if let Some(&k) = lone.get(&e.0).filter(|&&k| k != NONE) {
             for (c, m) in moves.iter_mut().enumerate() {
@@ -960,7 +1001,7 @@ fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<
             }
         }
     }
-    let camera = moves.map(|mut m| {
+    let camera = moves.each_mut().map(|m| {
         m.sort_by(f32::total_cmp);
         m.get(m.len() / 2).copied().unwrap_or(0.0)
     });
@@ -968,21 +1009,26 @@ fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<
     // Whoever stands still is found by its bottom level and its spot (a cell of half a metre), whatever the order: nearly all.
     // (One number of both. Should two ever meet in it, the wrong one keeps the place warm for the other: no ray sees that.)
     let spot = |level: u64, at: &[f32; 3]| at.iter().fold(level, |h, c| (h ^ (c * 2.0).floor() as i32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23));
-    let mut still = Chains::new(old.len(), (0..old.len()).filter(had).map(|k| (k, spot(old[k].0, &now[old[k].2 as usize]))));
-    let mut taken = vec![false; old.len()];
-    let mut left = Vec::new();
+    if !reuse { *chains = Chains::default(); }
+    chains.reset(old.len(), (0..old.len()).filter(had).map(|k| (k, spot(old[k].0, &now[old[k].2 as usize]))));
+    taken.clear();
+    taken.resize(old.len(), false);
+    left.clear();
     for (i, e) in list.iter_mut().enumerate().filter(|(_, e)| e.2 != NONE) {
-        match still.take(spot(e.0, &e.1), 0.01, 1e-4, |k| apart(&now[old[k].2 as usize], &e.1)) {
+        match chains.take(spot(e.0, &e.1), 0.01, 1e-4, |k| apart(&now[old[k].2 as usize], &e.1)) {
             Some(k) => (e.2, taken[k]) = (old[k].2, true),
             None => left.push(i),
         }
     }
     // The rest take the place of the nearest one left of their bottom level within 8 m: they moved, or stand at a cell's edge.
-    let mut moved = Chains::new(old.len(), (0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| (k, old[k].0)));
-    let mut new = Vec::new();
-    for i in left {
+    if !reuse { *chains = Chains::default(); }
+    if !reuse || !left.is_empty() {
+        chains.reset(old.len(), (0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| (k, old[k].0)));
+    }
+    new.clear();
+    for &i in left.iter() {
         let e = &mut list[i];
-        match moved.take(e.0, 64.0, 1e-4, |k| apart(&now[old[k].2 as usize], &e.1)) {
+        match chains.take(e.0, 64.0, 1e-4, |k| apart(&now[old[k].2 as usize], &e.1)) {
             Some(k) => (e.2, taken[k]) = (old[k].2, true),
             None => new.push(i),
         }
@@ -993,7 +1039,7 @@ fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<
     let mut free = then.free.clone();
     free.extend((0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| old[k].2));
     TOP_REFITS[4].fetch_add(new.len() as u64, Ordering::Relaxed);
-    for i in new {
+    for &i in new.iter() {
         let near = (0..free.len()).min_by(|&a, &b| apart(&now[free[a] as usize], &list[i].1).total_cmp(&apart(&now[free[b] as usize], &list[i].1)))?;
         list[i].2 = free.swap_remove(near);
     }
@@ -2678,6 +2724,69 @@ pub(crate) fn held() -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Synthetic lists only. Duplicate levels, invisible entries, camera translation, moved
+    // instances, new arrivals, and more churn than a refit permits.
+    fn sample_places(n: usize, change: usize) -> (Places, Vec<Placed3>) {
+        let room = (n + n / 16).next_multiple_of(64);
+        let mut old = Places { list: vec![], now: vec![], free: vec![] };
+        for k in 0..n {
+            let key = if k % 3 == 0 { k + 16 } else { k % 7 };
+            let p = [(k % 73) as f32, (k / 73) as f32, (k % 5) as f32];
+            let slot = if k % 41 == 0 { NONE } else { k as u32 };
+            old.list.push((key as u64, p, slot));
+            old.now.push(p);
+            if slot == NONE { old.free.push(k as u32); }
+        }
+        old.now.resize(room, [0.0; 3]);
+        old.free.extend(n as u32..room as u32);
+        let mut list = old.list.clone();
+        list.reverse();
+        for (i, (key, p, slot)) in list.iter_mut().enumerate() {
+            if *slot == NONE { continue; }
+            *slot = 0;
+            p[1] -= 0.25;
+            if change != 0 && i % 13 == 0 { p[0] += 0.5; }
+            if change != 0 && i % change == 0 { *key += 1 << 40; }
+        }
+        (old, list)
+    }
+
+    #[test]
+    fn refit_scratch_preserves_order_free_slots_and_rejection() {
+        for n in [2100, 3, 787, 0, 4096, 65, 2100, 4100, 64] {
+            for change in [0, 1, 113, 17, 0] {
+                let (old, mut a) = sample_places(n, change);
+                let mut b = a.clone();
+                let room = old.now.len();
+                let fresh = place_with(&old, &mut a, room, false);
+                assert_eq!(fresh, place_with(&old, &mut b, room, true));
+                assert_eq!(a, b);
+                if change == 0 { assert!(fresh.is_some()); }
+                if change == 1 && n > 64 { assert!(fresh.is_none()); }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing on synthetic instance lists"]
+    fn refit_scratch_timing() {
+        use std::hint::black_box;
+        const RUNS: u32 = 1000;
+        for n in [787, 2100] {
+            let (old, list) = sample_places(n, 113);
+            let mut input = list.clone();
+            for reuse in [false, true, false, true] {
+                let start = std::time::Instant::now();
+                for _ in 0..RUNS {
+                    input.copy_from_slice(&list);
+                    black_box(place_with(black_box(&old), &mut input, old.now.len(), reuse).unwrap());
+                }
+                eprintln!("instances={n} reuse={reuse} time={:?}", start.elapsed() / RUNS);
+            }
+        }
+    }
+
 
     #[test]
     fn instance_bounds_ignore_nonfinite_transforms() {
