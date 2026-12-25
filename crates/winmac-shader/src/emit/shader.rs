@@ -19,7 +19,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::ROAD))))
     }
 }
 
@@ -774,13 +774,22 @@ impl Shader {
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
-        let passes = self.clean;
+        let passes = self.clean & opt::MODULE;
         self.m.one_wave = self.threads.is_some_and(|t| t.iter().product::<u32>() <= 64);
         #[cfg(test)]
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
             .then(|| opt::check::before(&mut self.m, passes, self.threads));
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // Keep this correction separate from the value-preserving clean-up.
+        // Run it last so no later pass can move a derivative into a branch.
+        if self.pixel && self.clean & opt::ROAD != 0 && self.m.road_normal_gradients() {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "WINMAC_ROAD_GRADIENTS: matched four pixel normal reads");
+            });
         }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.

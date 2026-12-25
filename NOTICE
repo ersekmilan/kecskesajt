@@ -17,6 +17,15 @@ projects, combined and changed for Apple Silicon Macs from 2026 onward. The
 copyright of their authors in the parts that come from them is kept; this
 release carries no change to their licence.
 
+Road gradient experiment
+------------------------
+The road normal gradient pass and synthetic tests in winmac-shader are
+adapted from Vodka Continued, ClemEsBot1 and contributors, GPL-3.0-or-later,
+crates/larp-shader/src/emit/bitcode/opt.rs at
+https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/34d99105959cf60d3d1042b255b8389392c7b248
+(original road fix by @rison1337, VODKA #1566). Modified for WinMac's
+emitter, dispatch, format checks, cache key and Metal tests in 2026.
+
 Included third-party material
 -----------------------------
 - crates/winmac-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa

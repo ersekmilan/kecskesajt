@@ -215,6 +215,15 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Experimental road lighting
+
+Applies to no verified Apple family yet. Target for testing is family 10 (M5 Pro).
+For dark speckles on roads under headlights, try `WINMAC_ROAD_GRADIENTS=1` with the normal
+`WINMAC_SHADER_CLEAN=1`. Off by default. Only matching pixel programs take explicit gradients
+for four normal reads. The first run with each setting needs its own shader cache. Compare the
+same road at night after warming each cache. Check markings and distant surfaces for shimmer
+and blur. Remove the variable to revert. No frame-rate or visual result has been measured.
+
 ### Experimental frame pacing switches
 
 Apple families 7–10. These experiments are off by default. No in-game measurements yet.

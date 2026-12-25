@@ -1686,6 +1686,11 @@ mod tests {
     fn the_cache_keys_on_shader_clean() {
         let off = winmac_shader::emit::Options::default();
         let all = winmac_shader::emit::Options { shader_clean: winmac_shader::emit::clean::ALL, ..off };
+        let road = winmac_shader::emit::Options {
+            shader_clean: all.shader_clean | winmac_shader::emit::clean::ROAD,
+            ..all
+        };
+        assert_ne!(translation_build(all), translation_build(road));
         let dead = winmac_shader::emit::Options { shader_clean: winmac_shader::emit::clean::DEAD, ..off };
         assert_ne!(translation_build(off), translation_build(all));
         assert_ne!(translation_build(all), translation_build(dead));

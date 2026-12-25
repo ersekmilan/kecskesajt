@@ -1163,7 +1163,9 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
-    /// Every pass.
+    /// Separate opt-in pixel correction, excluded from the default mask.
+    pub const ROAD: u32 = super::bitcode::opt::ROAD;
+    /// The default clean-up passes.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
 

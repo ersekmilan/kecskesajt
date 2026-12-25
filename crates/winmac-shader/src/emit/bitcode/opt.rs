@@ -58,6 +58,9 @@ mod meet;
 #[cfg(test)]
 mod meet_tests;
 mod need;
+mod road;
+/// Reserved outside MODULE so a numeric clean-up mask cannot enable it.
+pub const ROAD: u32 = 1 << 8;
 mod same;
 
 use super::{

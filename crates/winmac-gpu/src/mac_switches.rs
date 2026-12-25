@@ -1226,11 +1226,22 @@ pub(crate) fn shader_clean() -> u32 {
         let on = std::env::var("WINMAC_SHADER_CLEAN").ok();
         let passes = std::env::var("WINMAC_SHADER_CLEAN_PASSES").ok();
         let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        let road = std::env::var("WINMAC_ROAD_GRADIENTS").ok();
+        let passes = with_road_gradients(passes, road.as_deref());
         if passes != 0 {
             tracing::info!(passes, "WINMAC_SHADER_CLEAN=1: translated modules get the clean-up passes");
         }
         passes
     })
+}
+
+// The full mask already participates in the translation and pipeline keys.
+fn with_road_gradients(passes: u32, value: Option<&str>) -> u32 {
+    if passes != 0 && value.map(str::trim) == Some("1") {
+        passes | winmac_shader::emit::clean::ROAD
+    } else {
+        passes
+    }
 }
 
 /// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
@@ -1249,7 +1260,18 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod shader_clean_tests {
-    use super::shader_clean_passes;
+    use super::{shader_clean_passes, with_road_gradients};
+
+    #[test]
+    fn road_is_a_separate_opt_in() {
+        use winmac_shader::emit::clean::{ALL, ROAD};
+        assert_eq!(ALL & ROAD, 0);
+        for v in [None, Some("0"), Some("true")] {
+            assert_eq!(with_road_gradients(ALL, v), ALL);
+        }
+        assert_eq!(with_road_gradients(0, Some("1")), 0);
+        assert_eq!(with_road_gradients(ALL, Some("1")), ALL | ROAD);
+    }
 
     #[test]
     fn the_clean_up_switch_is_off_or_names_its_passes() {
