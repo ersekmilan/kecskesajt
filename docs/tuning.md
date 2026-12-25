@@ -714,6 +714,44 @@ and `WINMAC_METAL_RT_PLACE_REUSE` at 0 and enable only one per run.
 The synthetic refit benchmark is `refit_scratch_timing` in the GPU crate's
 Windows tests. It times CPU placement including the input copy, not ray traversal.
 
+### Metal 4 RT decode batching
+
+`WINMAC_METAL_RT_DECODE_BATCH=1` (default off) groups 8–32 consecutive jobs
+in one dispatch. They must use the same decoder and write disjoint ranges of
+one private build buffer. Each original 64-thread group runs once. A batch
+holds at most 256 groups. Source aliases, missing mappings, large jobs and
+unavailable batch pipelines use the original path. The two variants share
+the decode arithmetic and have separate in-process pipeline slots.
+Metal 3, `WINMAC_METAL_RT_OVERLAP=0` and GPU timing instrumentation
+(`WINMAC_METAL_GPU_TIMES` above zero) also use the original path.
+
+Measured on Apple family 10 (M5 Pro) only. The synthetic `rt_decode_batch_cost`
+test submits 384 jobs alternating runs of plain 16-bit index and float3 position
+decodes. Run the ignored test alone, using `WINMAC_METAL4_CMD=1` and
+`WINMAC_METAL_COMPLETION_EARLY=0` in both arms so Metal reports GPU time
+before the sample ends. The table shows median GPU microseconds for the
+whole submission in two processes per mode, in off/on/on/off order, with
+10 warm-up and 60 measured submissions per run length in each process.
+
+| Consecutive jobs | CrossArch off | CrossArch on | Rosetta off | Rosetta on |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 95 | 84 | 92–95 | 82–83 |
+| 16 | 72 | 45–46 | 70–72 | 44–45 |
+| 32 | 62 | 26 | 62 | 26 |
+
+Four-job batches increased GPU time in an earlier trial, so short runs
+stay on the original path. These samples exclude acceleration structure
+builds, ray traversal and rendering. The frequency of eligible jobs in
+play is unknown.
+
+For a driving comparison, keep normal completion settings and leave GPU
+timing instrumentation off. Change only `WINMAC_METAL_RT_DECODE_BATCH`
+between launches. With `WINMAC_METAL_CPU_TIMES=1` in both, look for
+`first RT decode batch` and `RT decode: ... jobs in ... batches` in the
+enabled run. Repeat the same warm route at the same time of day and thermal
+pressure. Compare GPU ms, p95/p99 frame times, frames over 40 ms, GPU errors
+and moving reflections. Set the switch to 0 and restart to revert.
+
 ## Metal frame pacing diagnostics
 
 To isolate scenery that appears late on approach, compare the launcher's

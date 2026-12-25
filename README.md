@@ -230,6 +230,9 @@ Restart after changing a switch and compare the same warm scene with frame gener
 - With hardware rays, `WINMAC_METAL_RT_PLACE_REUSE=1` reuses CPU scratch for matching
   top-level instances. Measured on Apple family 10 (M5 Pro) only with synthetic lists.
   This keeps the refit schedule, ray count and output resolution unchanged.
+- With Metal 4 and hardware rays, `WINMAC_METAL_RT_DECODE_BATCH=1` groups independent
+  geometry decodes. Tested on Apple family 10 (M5 Pro) only, with synthetic inputs.
+  See [RT decode measurements](docs/tuning.md#metal-4-rt-decode-batching) for timings and limits.
 
 ### Coloured speckles on water, and fringes on edges in dark scenes
 

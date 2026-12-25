@@ -2316,7 +2316,9 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
             kept.extend(rt::record_jobs(m, &mut s, tops(), false));
             kept
         });
-        assert_eq!(kept.len(), 4, "a call's transforms, two bottom levels and a top level");
+        let buffers = 1 + usize::from(checked_plain_inputs());
+        assert_eq!(kept.len(), 3 + buffers, "two bottom levels, a top level, transforms and any decode buffer");
+        assert_eq!(kept.iter().filter(|k| matches!(k, rt::Kept::Buffer(_))).count(), buffers);
         let built = rt::structure(top).expect("the top level is in the table");
         assert!(built.top && built.header().is_some_and(|gpu| gpu != 0));
         assert_eq!(built.members, placed.len() as u64);
@@ -2445,6 +2447,132 @@ fn unpacked_on_the_cpu(b: &[u8], asked: u32, swap: bool, most: u32) -> Vec<u16> 
         }
     }
     out
+}
+
+// Both scenes with plain inputs include float3 vertices and plain indices.
+// Either default-on validation pass needs one additional buffer per call.
+fn checked_plain_inputs() -> bool {
+    ["WINMAC_METAL_RT_CLAMP_PLAIN", "WINMAC_METAL_RT_SANITIZE_FLOAT3"]
+        .iter().any(|key| !std::env::var(key).is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The other three decode formats, including a run longer than 32 jobs,
+/// the 256-group boundary, a larger scalar job, an unmapped source, and
+/// overwriting a previous output (must not run beside its first writer).
+#[test]
+fn rt_decode_batch_plain_formats_and_boundaries() {
+    use super::stream::RtPass;
+    let Some(m) = bridge("rt_decode_batch_plain_formats_and_boundaries") else { return };
+    let src = m.new_buffer(1 << 20).unwrap();
+    let dst = m.new_buffer(2 << 20).unwrap();
+    // SAFETY: own shared buffers, CPU writes precede submission, reads follow completion.
+    let input = unsafe { std::slice::from_raw_parts_mut(src.cpu as *mut u32, 1 << 18) };
+    let output = unsafe { std::slice::from_raw_parts_mut(dst.cpu as *mut u32, 2 << 18) };
+    for (i, x) in input.iter_mut().enumerate() {
+        *x = (1.0 + (i % 8191) as f32).to_bits();
+    }
+    output.fill(0xdeadbeef);
+    let mut expected = output.to_vec();
+    let mut s = Stream::default();
+    let mut at = 0;
+    for pass in [RtPass::PlainIndices16, RtPass::PlainIndices32, RtPass::Float3Positions] {
+        let half = matches!(pass, RtPass::PlainIndices16);
+        let start = at;
+        for k in 0..53 {
+            let n: usize = match k {
+                40..=46 => 64,
+                47 => 249 * 64,
+                48 => 256 * 64 + 1,
+                _ => 1 + (k * 37) % 137,
+            };
+            let count = if half { 2 * n - 1 } else { n };
+            let from = k * 17;
+            let to = if k == 8 { start } else { at };
+            let gone = k == 49;
+            s.rt_decode(pass, (src.handle, (4 * from) as u64), (dst.handle, (4 * to) as u64),
+                        count as u32, 12, 0, if gone { src.handle } else { 0 });
+            let words = &mut expected[to..to + 3 * n];
+            words.copy_from_slice(&input[from..from + 3 * n]);
+            if half {
+                words[3 * n - 2] &= 0xffff;
+                words[3 * n - 1] = 0;
+            }
+            if gone {
+                words.fill(0);
+            }
+            at += 3 * n + 4;
+        }
+    }
+    // Descending outputs can overlap in time. The ninth job reads the
+    // first output and must wait for it, even though its write is disjoint.
+    // Follow it with another full run to exercise the pipeline rebind.
+    for k in 0..17 {
+        let to = at + (16 - k) * 64;
+        let (source, from) = if k == 8 {
+            let first = at + 16 * 64;
+            expected.copy_within(first..first + 48, to);
+            (dst.handle, first)
+        } else {
+            let from = k * 53;
+            expected[to..to + 48].copy_from_slice(&input[from..from + 48]);
+            (src.handle, from)
+        };
+        s.rt_decode(RtPass::PlainIndices32, (source, (4 * from) as u64),
+                    (dst.handle, (4 * to) as u64), 16, 0, 0, 0);
+    }
+    let serial = m.submit(&mut s).unwrap();
+    assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+    assert_eq!(m.errors(), 0);
+    assert_eq!(output.iter().zip(&expected).position(|(a, b)| a != b), None, "first differing dword");
+    m.release(src.handle);
+    m.release(dst.handle);
+}
+
+/// Compare separate processes with WINMAC_METAL_RT_DECODE_BATCH=0 and 1.
+/// Set WINMAC_METAL_COMPLETION_EARLY=0 in both runs for GPU timings. The
+/// default wait can signal before the feedback handler adds its timestamps.
+/// Synthetic submissions only. No structure builds or rendering in these times.
+#[test]
+#[ignore = "a timing"]
+fn rt_decode_batch_cost() {
+    use super::stream::RtPass;
+    let Some(m) = bridge("rt_decode_batch_cost") else { return };
+    let src = m.new_buffer(4 << 20).unwrap();
+    let dst = m.new_buffer(4 << 20).unwrap();
+    // SAFETY: the CPU initializes its own allocation before any GPU work.
+    unsafe { std::ptr::write_bytes(src.cpu as *mut u8, 1, 4 << 20) };
+    let feedback = std::env::var("WINMAC_METAL_COMPLETION_EARLY").as_deref() == Ok("0");
+    for run in [2, 4, 8, 16, 32] {
+        let mut gpu = Vec::new();
+        let mut wall = Vec::new();
+        for i in 0..70 {
+            let mut s = Stream::default();
+            for j in 0..384 {
+                let pass = if (j / run) % 2 == 0 { RtPass::PlainIndices16 } else { RtPass::Float3Positions };
+                let off = j * 8192;
+                s.rt_decode(pass, (src.handle, off), (dst.handle, off), 32 + (j * 53 % 480) as u32, 12, 0, 0);
+            }
+            let before = GPU_NS.load(Ordering::Relaxed);
+            let start = Instant::now();
+            let serial = m.submit(&mut s).unwrap();
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+            let elapsed = start.elapsed().as_nanos();
+            if feedback {
+                assert!(m.completed() >= serial);
+            }
+            if i >= 10 {
+                gpu.push(GPU_NS.load(Ordering::Relaxed) - before);
+                wall.push(elapsed);
+            }
+        }
+        assert_eq!(m.errors(), 0);
+        gpu.sort_unstable();
+        wall.sort_unstable();
+        let time = if !feedback || gpu[30] == 0 { "unavailable".to_string() } else { format!("{} us", gpu[30] / 1000) };
+        println!("384 jobs, run {run}: median GPU {time}, wall {} us", wall[30] / 1000);
+    }
+    m.release(src.handle);
+    m.release(dst.handle);
 }
 
 /// `WINMAC_METAL_RT_DECODE` (the roadmap's Stage 2): the bridge's indices pass (`DECODE`
@@ -2855,22 +2983,24 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
         counted()
     };
     let before = (crate::rt::counts(), rt::held());
-    // The decoded bottom level: its three passes, its build, its top level and the view, in
-    // one submission, in the order `record_jobs` put them.
+    // Four independent builds give eight packed index and eight quantised
+    // position jobs in one call. Trace the last result against a separate
+    // plain build so a batch must feed a real acceleration structure.
     let mut s = Stream::default();
     let (kept, _pins) = memory::collecting(|| {
-        let mut kept = rt::record_jobs(m, &mut s, vec![bottom(decoded, 0)], false);
+        let builds = [0x4000, 0x5000, 0x6000, 0].map(|delta| bottom(decoded + delta, 0));
+        let mut kept = rt::record_jobs(m, &mut s, builds.into(), false);
         kept.extend(rt::record_jobs(m, &mut s, vec![top(top_decoded, decoded)], false));
         kept
     });
-    assert_eq!(kept.len(), 3, "the call's decoded buffer, the bottom level and the top level");
+    assert_eq!(kept.len(), 6, "one decoded buffer, four bottom levels and a top level");
     assert!(matches!(kept[0], rt::Kept::Buffer(_)), "the decoded buffer is the list's to keep");
     assert_eq!(rt::structure(decoded).expect("the decoded bottom level").members, world.len() as u64);
     let after = (crate::rt::counts(), rt::held());
     // (At least: the counters are the process's, and another test decodes beside this one.)
-    assert!(after.0[C_DECODED] - before.0[C_DECODED] >= 2, "two packed index buffers");
-    assert!(after.0[C_POSITIONS] - before.0[C_POSITIONS] >= 2, "two geometries of quantised positions");
-    assert!(after.0[C_POSITION_VERTICES] - before.0[C_POSITION_VERTICES] >= 2 * (row * row) as u64);
+    assert!(after.0[C_DECODED] - before.0[C_DECODED] >= 8, "eight packed index buffers");
+    assert!(after.0[C_POSITIONS] - before.0[C_POSITIONS] >= 8, "eight geometries of quantised positions");
+    assert!(after.0[C_POSITION_VERTICES] - before.0[C_POSITION_VERTICES] >= 8 * (row * row) as u64);
     let refused = |c: &[u64]| Refusal::ALL.iter().enumerate().map(|(i, _)| c[C_REFUSED + i]).sum::<u64>();
     assert_eq!(refused(&after.0), refused(&before.0), "nothing is refused");
     let gpu_decoded = trace(&mut s, top_decoded);
@@ -2886,7 +3016,9 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
         kept.extend(rt::record_jobs(m, &mut s, vec![top(top_copy, copy)], false));
         kept
     });
-    assert_eq!(kept.len(), 2, "no decoded buffer for plain inputs");
+    let checked = checked_plain_inputs();
+    assert_eq!(kept.len(), 2 + usize::from(checked), "two levels and, when checked, their decode buffer");
+    assert_eq!(matches!(kept[0], rt::Kept::Buffer(_)), checked);
     let gpu_plain = trace(&mut s, top_copy);
     println!(
         "{name}: the GPU's rays hit {} times through the decoded inputs (IDs' sum {:#x}), {} through the plain ones, the CPU's {hits} ({ids:#x})",

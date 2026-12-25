@@ -38,6 +38,67 @@ static int mtl4_alias_on(void)
 // encoder and once for the render pass that comes next.
 static int mtl4_alias_due = 0, mtl4_alias_due_render = 0, mtl4_alias_due_pass = 0;
 
+// Only runs that rt_independent already allows to execute concurrently.
+// The private decode buffer belongs to one build call. No reuse across calls,
+// no padding dispatches: one map entry for each original 64-thread group.
+struct rt_batch_job { u64 src, dst; struct rt_decode_args args; uint32_t pad; };
+struct rt_batch_data { uint16_t groups[256]; struct rt_batch_job jobs[32]; };
+_Static_assert(sizeof(struct rt_batch_job) == 40, "match Metal Job");
+_Static_assert(offsetof(struct rt_batch_data, jobs) == 512, "match Metal Batch");
+static _Atomic u64 rt_batches, rt_batched_jobs;
+
+// Four jobs saved host time but increased GPU time on M5 Pro. Check headers
+// first so that short runs don't require extra Metal object lookups.
+enum { RT_BATCH_MIN = 8 };
+static inline int rt_batch_candidate(const u64 *w, u64 words)
+{
+    if (words < 10 * RT_BATCH_MIN) return 0;
+    for (unsigned i = 1; i < RT_BATCH_MIN; i++)
+        if (w[10*i] != w[0] || w[10*i + 1] != w[1]) return 0;
+    return 1;
+}
+
+static int rt_batch_on(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METAL_RT_DECODE_BATCH");
+        on = v && !strcmp(v, "1");
+    });
+    return on;
+}
+
+// Stop before any unrecognised, unmapped, oversized or dependent job.
+// The usual single-job path still handles it, including its diagnostics.
+static unsigned rt_collect_batch(const u64 *w, u64 words, struct rt_batch_data *data, unsigned *groups)
+{
+    struct rt_write_run run = {0};
+    unsigned n = 0;
+    *groups = 0;
+    for (; n < 32 && words >= 10 && w[0] == (K_RT_DECODE | (10ull << 16)); n++, w += 10, words -= 10) {
+        const u64 *o = w + 1;
+        if (!o[1] || !o[3] || o[1] == o[3] || o[1] == o[8] || !o[5] || o[5] > UINT32_MAX) break;
+        if (n && (run.pass != o[0] || run.buffer != o[3])) break;
+        u64 threads = (o[0] == 0 || o[0] == 2) ? (o[5] + 1) / 2 : o[5];
+        u64 count = (threads + 63) / 64;
+        if (count > 256 - *groups) break;
+        __unsafe_unretained id<MTLBuffer> src = OBJ(o[1]), dst = OBJ(o[3]);
+        u64 base = o[2] & ~15ull;
+        if (o[2] >= src.length || o[4] % 4 || o[4] > dst.length || 12 * threads > dst.length - o[4]) break;
+        u64 limit = (src.length - base) / 4;
+        if (!limit) break;
+        if (!rt_independent(&run, o[0], o[3], o[4], o[4] + 12 * threads, 0) && n) break;
+        data->jobs[n] = (struct rt_batch_job){
+            src.gpuAddress + base, dst.gpuAddress + o[4],
+            {(uint32_t)o[5], (uint32_t)o[6], (uint32_t)(o[2] & 15),
+             (uint32_t)(limit > 0x3fffffffull ? 0x3fffffffull : limit), (uint32_t)o[7]}, 0
+        };
+        for (unsigned g = 0; g < count; g++) data->groups[(*groups)++] = (n << 8) | g;
+    }
+    return n;
+}
+
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
     id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs) API_AVAILABLE(macos(26.0))
@@ -218,6 +279,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int rt_split = mtl4_rt_split_n();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        const int rt_batch = rt_overlap && !gt_level && rt_batch_on();
 
         static int serial_compute = -1;
         if (serial_compute < 0) {
@@ -251,6 +313,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (!l || l > a->words - i) break;
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
+            } else if (rt_batch && k == K_RT_DECODE && l == 10) {
+                // The group map is shared by at least RT_BATCH_MIN jobs.
+                tlab_bytes += (sizeof(struct rt_batch_job) + offsetof(struct rt_batch_data, jobs) / RT_BATCH_MIN + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
             } else if (k == K_AMBIENT && l == 10) {
@@ -2410,6 +2475,42 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!dp || !dthreads) break;
                 id<MTLBuffer> rdiag = rt_diag_buffer();
                 if (!rdiag) { ok = 0; break; }
+                if (rt_batch && rt_batch_candidate(w + at, a->words - at)) {
+                    struct rt_batch_data data;
+                    unsigned groups;
+                    unsigned jobs = rt_collect_batch(w + at, a->words - at, &data, &groups);
+                    id<MTLComputePipelineState> batch = jobs >= RT_BATCH_MIN ? rt_decode_variant(o[0], true) : nil;
+                    if (batch) {
+                        memset(data.groups + groups, 0, (256 - groups) * sizeof(data.groups[0]));
+                        u64 addr = M4_TLAB(&data, sizeof(data.groups) + jobs * sizeof(data.jobs[0]));
+                        if (addr) {
+                            M4_PREP_DISPATCH();
+                            if (!ok) break;
+                            if (compute_dirty)
+                                [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                             visibilityOptions:MTL4VisibilityOptionDevice];
+                            [ce4 setComputePipelineState:batch];
+                            M4_RESET_C();
+                            [at_c setAddress:addr atIndex:0];
+                            [at_c setAddress:rdiag.gpuAddress atIndex:3];
+                            [ce4 dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            rt_run.buffer = 0; // rebind even if the next scalar job has this same pass
+                            ce4_stages_dirty |= MTLStageDispatch;
+                            compute_dirty = 1;
+                            if (profile_cpu) {
+                                atomic_fetch_add(&rt_batched_jobs, jobs);
+                                atomic_fetch_add(&rt_batches, 1);
+                            }
+                            static dispatch_once_t first;
+                            dispatch_once(&first, ^{
+                                fprintf(stderr, "winmac_metal: first RT decode batch: %u jobs, %u groups\n", jobs, groups);
+                            });
+                            len = jobs * 10;
+                            break;
+                        }
+                    }
+                }
 #else
                 if (len != 10 || o[0] > 1 || !o[1] || !o[3]) { ok = 0; break; }
                 id<MTLComputePipelineState> dp = rt_decode_pipeline(o[0]);

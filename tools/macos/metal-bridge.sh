@@ -5749,9 +5749,18 @@ static const char *const RT_DECODE_SOURCE =
     "    }\n"
     "    return i;\n"
     "}\n"
-    "kernel void rt_indices(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-    "                       constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
-    "                       uint p [[thread_position_in_grid]]) {\n"
+    "#ifdef WM_BATCH\n"
+    "struct Job { ulong src, dst; Args args; uint pad; };\n"
+    "struct Batch { ushort groups[256]; Job jobs[32]; };\n"
+    "#define DECODE(name, tid) kernel void name(constant Batch &batch [[buffer(0)]], device atomic_uint *diag [[buffer(3)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) { \\\n"
+    "    uint tag = batch.groups[group]; constant Job &job = batch.jobs[tag >> 8]; \\\n"
+    "    const device uint *src = (const device uint *)job.src; device uint *out = (device uint *)job.dst; \\\n"
+    "    constant Args &a = job.args; uint tid = (tag & 255u) * 64u + lane;\n"
+    "#else\n"
+    "#define DECODE(name, tid) kernel void name(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]], \\\n"
+    "    constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]], uint tid [[thread_position_in_grid]]) {\n"
+    "#endif\n"
+    "DECODE(rt_indices, p)\n"
     "    if (2u * p >= a.count) return;\n"
     "    uint blocks = word(src, a, 0u) & 0x1FFFFu;\n"
     "    uint words = word(src, a, 4u);\n"
@@ -5762,9 +5771,7 @@ static const char *const RT_DECODE_SOURCE =
     "    out[3u * p + 1u] = x.z | (y.x << 16);\n"
     "    out[3u * p + 2u] = y.y | (y.z << 16);\n"
     "}\n"
-    "kernel void rt_positions(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-    "                         constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
-    "                         uint v [[thread_position_in_grid]]) {\n"
+    "DECODE(rt_positions, v)\n"
     "    if (v >= a.count) return;\n"
     "    float3 offset = float3(as_type<float>(word(src, a, 0u)), as_type<float>(word(src, a, 4u)), as_type<float>(word(src, a, 8u)));\n"
     "    uint mode = word(src, a, 12u);\n"
@@ -5795,9 +5802,7 @@ static const char *const RT_DECODE_SOURCE =
     "    }\n"
     "    return i;\n"
     "}\n"
-    "kernel void rt_plain_indices16(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-    "                               constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
-    "                               uint p [[thread_position_in_grid]]) {\n"
+    "DECODE(rt_plain_indices16, p)\n"
     "    if (2u * p >= a.count) return;\n"
     "    uint3 x = plain16_tri(src, a, 2u * p, diag);\n"
     "    uint3 y = plain16_tri(src, a, 2u * p + 1u, diag);\n"
@@ -5805,9 +5810,7 @@ static const char *const RT_DECODE_SOURCE =
     "    out[3u * p + 1u] = x.z | (y.x << 16);\n"
     "    out[3u * p + 2u] = y.y | (y.z << 16);\n"
     "}\n"
-    "kernel void rt_plain_indices32(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-    "                               constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
-    "                               uint t [[thread_position_in_grid]]) {\n"
+    "DECODE(rt_plain_indices32, t)\n"
     "    if (t >= a.count) return;\n"
     "    uint o = 12u * t;\n"
     "    uint3 i = uint3(word(src, a, o), word(src, a, o + 4u), word(src, a, o + 8u));\n"
@@ -5819,9 +5822,7 @@ static const char *const RT_DECODE_SOURCE =
     "    out[3u * t + 1u] = i.y;\n"
     "    out[3u * t + 2u] = i.z;\n"
     "}\n"
-    "kernel void rt_float3_positions(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-    "                                constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
-    "                                uint v [[thread_position_in_grid]]) {\n"
+    "DECODE(rt_float3_positions, v)\n"
     "    if (v >= a.count) return;\n"
     "    uint base = a.arg * v;\n"
     "    uint ux = word(src, a, base);\n"
@@ -5852,24 +5853,30 @@ static id<MTLBuffer> rt_diag_buffer(void)
     });
     return rt_diag_buf;
 }
-static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
+static id<MTLComputePipelineState> rt_decode_variant(u64 pass, bool batch)
 {
-    static id<MTLComputePipelineState> made[5];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static id<MTLComputePipelineState> made[2][5];
+    static dispatch_once_t once[2];
+    dispatch_once(&once[batch], ^{
         NSError *e = nil;
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
+        if (batch) opts.preprocessorMacros = @{@"WM_BATCH": @1};
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_DECODE_SOURCE] options:opts error:&e];
         if (!l) fprintf(stderr, "winmac_metal: the structure inputs' decode library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static const char *const names[5] = { "rt_indices", "rt_positions", "rt_plain_indices16", "rt_plain_indices32", "rt_float3_positions" };
         for (int i = 0; i < 5; i++) {
             id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
-            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: the decode pipeline %s failed: %s\n", names[i], e.localizedDescription.UTF8String ?: "?");
+            made[batch][i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!made[batch][i]) fprintf(stderr, "winmac_metal: the decode pipeline %s failed: %s\n", names[i], e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return pass < 5 ? made[pass] : nil;
+    return pass < 5 ? made[batch][pass] : nil;
+}
+
+static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
+{
+    return rt_decode_variant(pass, false);
 }
 
 // WINMAC_METAL_RT_POSITIONS_MB: a bottom level's copy of its triangles' positions for the replacements that read the
@@ -9196,6 +9203,11 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu: same-targets %llu mergeable %llu)",
                   atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0),
                   atomic_exchange(&bp_bar_same, 0), atomic_exchange(&bp_bar_merge, 0));
+#if WINMAC_HAVE_MTL4
+    if (rt_batch_on())
+        n += snprintf(line + n, sizeof line - n, " | RT decode: %llu jobs in %llu batches",
+                      atomic_exchange(&rt_batched_jobs, 0), atomic_exchange(&rt_batches, 0));
+#endif
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
