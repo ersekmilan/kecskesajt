@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::{VIEW_TAG, View, view_at};
+pub(crate) use super::buffer_range;
 
 mod batches;
 use crate::metal::pages::{self, Ours, Table};
@@ -2640,33 +2641,6 @@ impl Drop for MetalHeap {
         crate::metal::memory::bury_memory(self.entries.cast());
         let _ = self.bytes;
     }
-}
-
-/// A buffer view's range from its description words: (offset, size) in
-/// bytes, given the buffer's size. SRV and UAV descriptions differ in where
-/// the buffer fields are.
-pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64, u64) {
-    let (format, dimension) = (desc[0], desc[1]);
-    const BUFFER: u32 = 1;
-    const RAW: u32 = 1;
-    if dimension != BUFFER {
-        return (0, len);
-    }
-    // SRV: union at word 4; UAV: at word 2 (no component mapping).
-    let at = if unordered { 2 } else { 4 };
-    let first = u64::from(desc[at]) | u64::from(desc[at + 1]) << 32;
-    let (elements, stride) = (u64::from(desc[at + 2]), u64::from(desc[at + 3]));
-    // The flags are word 8 in both.
-    let flags = desc[8];
-    let size = if flags & RAW != 0 {
-        4
-    } else if stride != 0 {
-        stride
-    } else {
-        crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
-    };
-    let offset = (first * size).min(len);
-    (offset, (elements * size).min(len - offset))
 }
 
 fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
@@ -5882,19 +5856,6 @@ mod tests {
         }
         let samplers = MetalHeap::new(true, 4).expect("a sampler heap twin");
         assert!(samplers.bytes >= HEAP_SAMPLERS as usize * size_of::<Entry>());
-    }
-
-    #[test]
-    fn buffer_views_take_their_ranges_from_their_descriptions() {
-        // A raw SRV: R32_TYPELESS, buffer, mapping, pad, first 16, 64 elements, stride 0, flags RAW.
-        let raw = [39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0];
-        assert_eq!(buffer_range(&raw, false, 4096), (64, 256));
-        // A structured UAV: unknown format, buffer, first 2, 10 elements of 48 bytes.
-        let structured = [0, 1, 2, 0, 10, 48, 0, 0, 0, 0];
-        assert_eq!(buffer_range(&structured, true, 4096), (96, 480));
-        // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
-        let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
-        assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
     }
 
     #[test]

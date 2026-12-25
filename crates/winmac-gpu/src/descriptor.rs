@@ -1735,6 +1735,34 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
     }));
 }
 
+/// A buffer view's range from its description words: (offset, size) in
+/// bytes, given the buffer's size. SRV and UAV descriptions differ in where
+/// the buffer fields are.
+#[cfg(any(windows, test))]
+pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64, u64) {
+    let (format, dimension) = (desc[0], desc[1]);
+    const BUFFER: u32 = 1;
+    const RAW: u32 = 1;
+    if dimension != BUFFER {
+        return (0, len);
+    }
+    // SRV: union at word 4; UAV: at word 2 (no component mapping).
+    let at = if unordered { 2 } else { 4 };
+    let first = u64::from(desc[at]) | u64::from(desc[at + 1]) << 32;
+    let (elements, stride) = (u64::from(desc[at + 2]), u64::from(desc[at + 3]));
+    // The flags are word 8 in both.
+    let flags = desc[8];
+    let size = if flags & RAW != 0 {
+        4
+    } else if stride != 0 {
+        stride
+    } else {
+        crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
+    };
+    let offset = (first * size).min(len);
+    (offset, (elements * size).min(len - offset))
+}
+
 /// mac (`crate::list::metal`, barriers by reach): the title memory (`[start, end)`, up to two ranges, `(0, 0)`
 /// for none) the view a descriptor slot's words (tag, index, generation) name is of. A slot that holds no view
 /// names none. `None`: it cannot be told (a record no longer current, a resource with no bound).
@@ -1747,7 +1775,7 @@ pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64)
     // A buffer view's own bytes of its buffer (`whole`), as its description says; a texture's, all of it.
     let part = |whole: (u64, u64), buffer: bool, desc: Option<&[u32; 10]>, unordered: bool| -> (u64, u64) {
         let Some(d) = desc.filter(|_| buffer) else { return whole };
-        let (offset, size) = metal::buffer_range(d, unordered, whole.1 - whole.0);
+        let (offset, size) = buffer_range(d, unordered, whole.1 - whole.0);
         let start = whole.0.saturating_add(offset).min(whole.1);
         (start, start.saturating_add(size.max(1)).min(whole.1).max(start + 1))
     };
@@ -2163,6 +2191,19 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn buffer_views_take_their_ranges_from_their_descriptions() {
+        // A raw SRV: R32_TYPELESS, buffer, mapping, pad, first 16, 64 elements, stride 0, flags RAW.
+        let raw = [39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0];
+        assert_eq!(buffer_range(&raw, false, 4096), (64, 256));
+        // A structured UAV: unknown format, buffer, first 2, 10 elements of 48 bytes.
+        let structured = [0, 1, 2, 0, 10, 48, 0, 0, 0, 0];
+        assert_eq!(buffer_range(&structured, true, 4096), (96, 480));
+        // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
+        let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
+        assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
+    }
 
     /// The subresources a render target or depth view shows, for the native
     /// pass to attach a mip or a slice as a texture view, and the
