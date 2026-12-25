@@ -127,8 +127,7 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// The address destinations in the arena of the storage reads enqueued and
 /// not finished (`winmac_hle` dstorage tells: [`read_enqueued`],
 /// [`read_finished`]), and how many: with none nothing is locked.
-// shortcut: a read dropped unrun (its queue closed) stays here, and a block
-// it named rests for the run; the title closes no queue with reads waiting.
+// A dropped request retires one entry, just like a completed worker read.
 static READS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static READS_NOW: AtomicUsize = AtomicUsize::new(0);
 
@@ -142,7 +141,7 @@ pub fn read_enqueued(at: usize, len: usize) {
     READS_NOW.fetch_add(1, Relaxed);
 }
 
-/// That read has run (or failed).
+/// That read completed, failed or was dropped before execution.
 pub fn read_finished(at: usize, len: usize) {
     if READS_NOW.load(Relaxed) == 0 || !in_arena(at, len) {
         return;
@@ -2267,6 +2266,11 @@ mod tests {
         assert_eq!(used(title), 2 << 20);
         // A read into the block, not finished: given back, it rests.
         read_enqueued(half + 4096, 65536);
+        // A second request for the same range is discarded before execution.
+        // Its cancellation must not retire the first request as well.
+        read_enqueued(half + 4096, 65536);
+        read_finished(half + 4096, 65536);
+        assert!(in_flight(half + 4096, 65536));
         // SAFETY: as above.
         unsafe { free_map_locked(b.as_mut_ptr(), Locked::of(title)) };
         assert_eq!(used(title), 0, "The title's count leaves at the release");
@@ -2275,6 +2279,7 @@ mod tests {
         assert!(unsafe { alloc_map_locked(c.as_mut_ptr(), Locked::of(title)) }.is_ok());
         assert_ne!(destination(&c, 0), half, "not handed out again under the read");
         read_finished(half + 4096, 65536);
+        assert!(!in_flight(half + 4096, 65536));
         let mut d = map(&[], &[2 << 20]);
         // SAFETY: as above.
         assert!(unsafe { alloc_map_locked(d.as_mut_ptr(), Locked::of(title)) }.is_ok());

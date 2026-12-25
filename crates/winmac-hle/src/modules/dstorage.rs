@@ -848,14 +848,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose upload is not queued. Its hold on the buffer's
         // memory goes with it.
-        if let Some(into) = take_hold(&job.request) {
-            winmac_gpu::mips::landed(into, result.is_ok());
-        }
-        // `WINMAC_PAGER_ARENA`: a read into the
-        // allocator's arena has run; a block it named may go back.
-        if winmac_gpu::pager::on() && job.request.options & PAGE_DESTINATION == 0 && !job.request.destination.is_null() {
-            winmac_gpu::pager::read_finished(job.request.destination as usize, job.request.destination_size as usize);
-        }
+        settle_read(&job.request, result.is_ok());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -1361,9 +1354,24 @@ fn drop_unrun(command: Command) {
 
 /// [`drop_unrun`] for a read.
 fn drop_unrun_read(request: &Request) {
+    settle_read(request, false);
+}
+
+/// Exactly one terminal path owns a request, whether it ran or not. Release
+/// its arena reservation after mip landing and outside the scheduler lock.
+fn settle_read(request: &Request, success: bool) {
     if let Some(into) = take_hold(request) {
-        winmac_gpu::mips::landed(into, false);
+        winmac_gpu::mips::landed(into, success);
     }
+    if let Some((at, len)) = pager_range(request, winmac_gpu::pager::on()) {
+        winmac_gpu::pager::read_finished(at, len);
+    }
+}
+
+/// Enqueue and completion must agree. A page list is not a flat address.
+fn pager_range(request: &Request, enabled: bool) -> Option<(usize, usize)> {
+    (enabled && request.options & PAGE_DESTINATION == 0 && !request.destination.is_null())
+        .then_some((request.destination as usize, request.destination_size as usize))
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1478,8 +1486,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     hold(&request);
     // `WINMAC_PAGER_ARENA`: the allocator in the
     // pager's place is told of a read into its arena, from here to its end.
-    if winmac_gpu::pager::on() && request.options & PAGE_DESTINATION == 0 && !request.destination.is_null() {
-        winmac_gpu::pager::read_enqueued(request.destination as usize, request.destination_size as usize);
+    if let Some((at, len)) = pager_range(&request, winmac_gpu::pager::on()) {
+        winmac_gpu::pager::read_enqueued(at, len);
     }
     queue(this, Command::Read(request));
 }
@@ -3588,6 +3596,20 @@ mod tests {
             "{how}: the read's hold must be taken"
         );
         mips::release(handle);
+    }
+
+    #[test]
+    fn pager_tracks_only_flat_read_destinations() {
+        let mut data = [0u8; 64];
+        let ptr = data.as_mut_ptr().cast();
+        let mut r = request(MEMORY_SOURCE, ptr, 64, std::ptr::null(), 0, 64);
+        assert_eq!(pager_range(&r, true), Some((ptr as usize, 64)));
+        assert_eq!(pager_range(&r, false), None);
+        r.options |= PAGE_DESTINATION;
+        assert_eq!(pager_range(&r, true), None);
+        r.options = 0;
+        r.destination = std::ptr::null_mut();
+        assert_eq!(pager_range(&r, true), None);
     }
 
     #[test]
